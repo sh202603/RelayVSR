@@ -8,7 +8,12 @@ import itertools
 import torch
 
 from ..checkpoints import load_checkpoints
-from ..models.wan.fp8 import convert_wan_fp8, release_cross_attention_kv
+from ..models.wan.fp8 import (
+    convert_block_fp8,
+    convert_wan_fp8,
+    fp8_available,
+    release_cross_attention_kv,
+)
 from ..models.wan.offload import WanBlockStreamer, one_block_at_a_time
 from ..models.wan.sampling import WanVSRPipeline
 from .streaming import CollaborativeFrameStream
@@ -78,16 +83,18 @@ def build_stream(
             ):
                 tensor.data = tensor.data.clone()
     # FP8 comes last: a later dtype cast would turn the weights back.
-    resolved_weights = (
-        "fp8"
-        if wan_weights == "fp8" and convert_wan_fp8(wan, blocks_on_host=wan_offload)
-        else "bf16"
-    )
     if wan_offload:
-        # After FP8: the streamer copies the weights as they are and never casts them.
+        # The streamer converts each block on the GPU and copies it to the host as it is.
+        fp8 = wan_weights == "fp8" and fp8_available(wan)
         wan.block_streamer = WanBlockStreamer(
-            wan.blocks, device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v)
+            wan.blocks,
+            device,
+            skip=lambda block: (block.attn2.to_k, block.attn2.to_v),
+            prepare=convert_block_fp8 if fp8 else None,
         )
+        resolved_weights = "fp8" if fp8 else "bf16"
+    else:
+        resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
     stream = CollaborativeFrameStream(
         wan_model=wan,
         flash_model=flash,
