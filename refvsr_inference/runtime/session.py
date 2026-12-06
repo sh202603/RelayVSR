@@ -5,7 +5,13 @@ from __future__ import annotations
 import torch
 
 from ..checkpoints import load_checkpoints
-from ..models.wan.fp8 import convert_wan_fp8, release_cross_attention_kv
+from ..models.wan.fp8 import (
+    convert_block_fp8,
+    convert_wan_fp8,
+    fp8_available,
+    release_cross_attention_kv,
+)
+from ..models.wan.offload import WanBlockStreamer, blocks_from_checkpoint
 from ..models.wan.sampling import WanVSRPipeline
 from .streaming import CollaborativeFrameStream
 
@@ -24,21 +30,30 @@ def build_stream(
     kv_cache="auto",
     kv_cache_dtype="native",
     wan_weights="bf16",
+    wan_offload=False,
 ) -> CollaborativeFrameStream:
     """Load both models and return a stream whose ``frames()`` can be called per video.
 
     The options mean what the CLI options of the same names mean. ``stream.scale``
     is the factor of the checkpoints (4 or 2) and ``stream.wan_weights`` the
     weights in use: ``bf16`` when FP8 was requested but is unavailable.
+    ``wan_offload`` keeps the Wan block weights in host memory and streams them to the
+    GPU block by block (``stream.wan.block_streamer``); the output is unchanged.
     """
     if wan_weights not in ("bf16", "fp8"):
         raise ValueError("wan_weights must be bf16 or fp8.")
     if wan_weights == "fp8" and dtype != "bf16":
         raise ValueError("--wan-weights fp8 requires --dtype bf16.")
     device = torch.device(device)
+    if wan_offload and device.type != "cuda":
+        raise ValueError("--wan-offload requires a CUDA device.")
     compute_dtype = DTYPES[dtype]
     wan, flash = load_checkpoints(
-        wan_checkpoint, flash_checkpoint, device=device, dtype=compute_dtype
+        wan_checkpoint,
+        flash_checkpoint,
+        device=device,
+        dtype=compute_dtype,
+        wan_blocks_on_host=wan_offload,
     )
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
@@ -51,13 +66,42 @@ def build_stream(
             "kv_cache_window_size": wan.temporal_context_frames,
         },
     )
-    sampler.prepare_streaming(
-        model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
-    )
-    # The text K/V are cached now, so their projections can leave the GPU.
-    release_cross_attention_kv(wan)
-    # FP8 comes last: a later dtype cast would turn the weights back.
-    resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
+    if wan_offload:
+        # One pass over the blocks: each is read from the file, builds its part of the text
+        # cache, becomes FP8 if asked (still last, with no cast after it) and is packed into
+        # host memory, so that a single block is ever outside the locked host buffer.
+        fp8 = wan_weights == "fp8" and fp8_available(wan)
+        streamer = WanBlockStreamer(device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v))
+
+        def finish(block):
+            # The text K/V are cached now, so their projections can leave the GPU.
+            block.attn2.to_k.to("cpu")
+            block.attn2.to_v.to("cpu")
+            if fp8:
+                convert_block_fp8(block)
+            streamer.pack(block)
+
+        reader = wan.block_reader
+        with blocks_from_checkpoint(wan.blocks, reader, device, compute_dtype, finish):
+            sampler.prepare_streaming(
+                model=wan,
+                prompt_embeds=wan.prompt_embeds,
+                device=device,
+                compute_dtype=compute_dtype,
+            )
+        reader.close()
+        del wan.block_reader
+        streamer.start(wan.blocks)
+        wan.block_streamer = streamer
+        resolved_weights = "fp8" if fp8 else "bf16"
+    else:
+        sampler.prepare_streaming(
+            model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
+        )
+        # The text K/V are cached now, so their projections can leave the GPU.
+        release_cross_attention_kv(wan)
+        # FP8 comes last: a later dtype cast would turn the weights back.
+        resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
     stream = CollaborativeFrameStream(
         wan_model=wan,
         flash_model=flash,

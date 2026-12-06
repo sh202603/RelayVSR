@@ -117,12 +117,10 @@ def _targets(block):
     yield block.ffn.net, "2"
 
 
-@torch.no_grad()
-def convert_wan_fp8(wan) -> int:
-    """Replace the block linears of a loaded BF16 CUDA model in place.
+def fp8_available(wan) -> bool:
+    """Whether the block linears of a loaded BF16 CUDA model can become FP8.
 
-    Returns the number of converted layers, or 0 after a warning when FP8 is
-    unavailable; the model is then left untouched.
+    Warns and returns False when FP8 is unavailable on this GPU or build.
     """
     parameter = next(wan.parameters())
     try:
@@ -135,14 +133,35 @@ def convert_wan_fp8(wan) -> int:
     except Exception as error:  # noqa: BLE001 - any failure means "keep bf16"
         warnings.warn(
             f"FP8 Wan weights disabled ({type(error).__name__}: {error}); using bf16.",
-            stacklevel=2,
+            stacklevel=3,
         )
-        return 0
-    for parent, name in pending:
-        # One layer at a time, so bf16 and FP8 copies of the model never coexist.
+        return False
+    return True
+
+
+@torch.no_grad()
+def convert_block_fp8(block) -> int:
+    """Replace the linears of one block on the GPU in place; returns their number."""
+    count = 0
+    for parent, name in _targets(block):
+        # One layer at a time, so bf16 and FP8 copies of the block never coexist.
         setattr(parent, name, FP8Linear(getattr(parent, name)))
+        count += 1
+    return count
+
+
+@torch.no_grad()
+def convert_wan_fp8(wan) -> int:
+    """Replace the block linears of a loaded BF16 CUDA model in place.
+
+    Returns the number of converted layers, or 0 after a warning when FP8 is
+    unavailable; the model is then left untouched.
+    """
+    if not fp8_available(wan):
+        return 0
+    count = sum(convert_block_fp8(block) for block in wan.blocks)
     torch.cuda.empty_cache()
-    return len(pending)
+    return count
 
 
 def release_cross_attention_kv(wan) -> None:

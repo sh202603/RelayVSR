@@ -28,6 +28,9 @@ the frames are identical to upstream.
   See [Memory](#memory).
 - **Optional FP8 weights and int8 cache**: less VRAM and faster keyframes, with
   a slightly different output.
+- **Optional weight streaming**: `--wan-offload` keeps the Wan weights in host
+  memory, which brings the peak VRAM at 4K output from about 11.3 GiB to
+  3.7 GiB. The output is unchanged.
 - **2× checkpoints**: the 2× model of the LightX2V team runs with the same
   command. See [2× upscaling](#2-upscaling).
 - **Audio pass-through**: the input audio is copied without re-encoding.
@@ -155,6 +158,14 @@ timings and peak VRAM when it ends.
   host memory (about 12 GB of RAM at 4K output) and moves one layer at a time to
   the GPU. The output is identical; each keyframe takes longer. `auto`, the
   default, uses the GPU only when the cache fits.
+- `--wan-offload`: keep the Wan block weights in host memory and copy each
+  block to the GPU just before it is used. The output is identical and the
+  speed about the same. It page-locks about 8 GiB of RAM (4 GiB with
+  `--wan-weights fp8`) and needs a CUDA device. With the cache in host memory,
+  peak VRAM at 4K output goes from 11.3 to 3.7 GiB (from 7.3 to 3.5 GiB with
+  FP8). The freed VRAM can make `auto` place the K/V cache on the GPU; pass
+  `--kv-cache cpu` to keep VRAM low. If the RAM cannot be locked, a warning is
+  printed and each keyframe takes about twice as long.
 - `--kv-cache-dtype int8`: store the cache as int8, halving it.
 - `--wan-weights fp8`: run the Wan block linears in FP8, roughly halving the
   weights on the GPU and speeding up each keyframe. Needs an RTX 40 series or
@@ -162,7 +173,8 @@ timings and peak VRAM when it ends.
 
 The last two change the output slightly, so they are off by default. On a 16 GB
 GPU at 4K output, `--wan-weights fp8 --kv-cache gpu --kv-cache-dtype int8` is the
-fastest combination and `--wan-weights fp8 --kv-cache cpu` uses the least VRAM.
+fastest combination and `--wan-weights fp8 --kv-cache cpu --wan-offload` uses
+the least VRAM.
 
 ## Long videos
 

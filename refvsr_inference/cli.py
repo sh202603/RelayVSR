@@ -58,6 +58,10 @@ def parse_args(argv=None):
         "--wan-weights", choices=["bf16", "fp8"], default="bf16",
         help="fp8 halves the Wan block weights on the GPU but changes the output slightly",
     )
+    parser.add_argument(
+        "--wan-offload", action="store_true",
+        help="Keep the Wan block weights in host memory and stream them to the GPU",
+    )
     parser.add_argument("--max-frames", type=int)
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
@@ -109,8 +113,16 @@ def run(args):
         kv_cache=args.kv_cache,
         kv_cache_dtype=args.kv_cache_dtype,
         wan_weights=args.wan_weights,
+        wan_offload=args.wan_offload,
     )
     wan, wan_weights = stream.wan, stream.wan_weights
+    if args.wan_offload:
+        streamer = wan.block_streamer
+        print(
+            f"Wan blocks streamed from {'pinned' if streamer.pinned else 'pageable'} host memory: "
+            f"{streamer.host_bytes / 2**30:.2f} GiB on the host, "
+            f"{streamer.slot_bytes / 2**30:.2f} GiB of GPU slots"
+        )
     store = checkpoint = None
     if args.resume:
         # Parts must end on keyframes, which are window_size - 1 frames apart.

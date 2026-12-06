@@ -51,6 +51,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention as _flex_attention,
 )
 
+from refvsr_inference.host_memory import locked_empty
 from refvsr_inference.models.wan.rotary import apply_wan_rotary as _apply_wan_rotary
 from refvsr_inference.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention
 
@@ -167,6 +168,12 @@ class WanKVScratch:
 def _empty_store(shape, dtype, device, on_host: bool) -> torch.Tensor:
     if not on_host:
         return torch.empty(shape, dtype=dtype, device=device)
+    try:
+        return locked_empty(shape, dtype)
+    except (RuntimeError, OSError):
+        pass
+    # Registering an ordinary mapping may be refused where torch's own pinned memory is
+    # not (untested on Windows); that is how the cache was allocated before.
     try:
         return torch.empty(shape, dtype=dtype, pin_memory=True)
     except RuntimeError:
