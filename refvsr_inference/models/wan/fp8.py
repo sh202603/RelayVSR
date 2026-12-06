@@ -118,11 +118,12 @@ def _targets(block):
 
 
 @torch.no_grad()
-def convert_wan_fp8(wan) -> int:
+def convert_wan_fp8(wan, *, blocks_on_host=False) -> int:
     """Replace the block linears of a loaded BF16 CUDA model in place.
 
     Returns the number of converted layers, or 0 after a warning when FP8 is
-    unavailable; the model is then left untouched.
+    unavailable; the model is then left untouched. With ``blocks_on_host`` the blocks
+    are in host memory: each one is quantized on the GPU and goes back to the host.
     """
     parameter = next(wan.parameters())
     try:
@@ -138,6 +139,14 @@ def convert_wan_fp8(wan) -> int:
             stacklevel=2,
         )
         return 0
+    if blocks_on_host:
+        for block in wan.blocks:
+            block.to(parameter.device)
+            for parent, name in _targets(block):
+                setattr(parent, name, FP8Linear(getattr(parent, name)))
+            block.to("cpu")
+        torch.cuda.empty_cache()
+        return len(pending)
     for parent, name in pending:
         # One layer at a time, so bf16 and FP8 copies of the model never coexist.
         setattr(parent, name, FP8Linear(getattr(parent, name)))

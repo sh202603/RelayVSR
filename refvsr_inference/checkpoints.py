@@ -17,10 +17,14 @@ FLASH_FORMATS = {"refvsr-flash-v1": 4, "relayvsr-flash-x2-v1": 2}
 
 
 @torch.no_grad()
-def load_checkpoints(wan_path, flash_path, *, device="cuda", dtype=torch.bfloat16):
+def load_checkpoints(
+    wan_path, flash_path, *, device="cuda", dtype=torch.bfloat16, wan_blocks_on_host=False
+):
     """Wan includes its prompt; both files include their architecture metadata.
 
     The factor (4x or 2x) follows from the files; ``flash.upscale_factor`` holds it.
+    With ``wan_blocks_on_host`` the Wan blocks stay in host memory and only the rest of
+    Wan goes to ``device``, so the blocks never occupy the GPU all at once.
     """
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
         metadata = handle.metadata() or {}
@@ -65,6 +69,18 @@ def load_checkpoints(wan_path, flash_path, *, device="cuda", dtype=torch.bfloat1
         flash = FlashVSRConditionNet.from_variant(variant, **flash_config)
     wan.load_state_dict(load_file(str(wan_path), device="cpu"), strict=True, assign=True)
     flash.load_state_dict(load_file(str(flash_path), device="cpu"), strict=True, assign=True)
-    wan = wan.to(device=device, dtype=dtype).eval().requires_grad_(False)
+    if wan_blocks_on_host:
+        wan = wan.to(dtype=dtype).eval().requires_grad_(False)
+        for child in wan.children():
+            if child is not wan.blocks:
+                child.to(device)
+        for parameter in wan.parameters(recurse=False):
+            parameter.data = parameter.data.to(device)
+        # Replace buffers rather than their .data: a buffer may be a view whose base, a
+        # tensor of the mapped checkpoint, would keep the whole file resident.
+        for name, buffer in wan.named_buffers(recurse=False):
+            wan.register_buffer(name, buffer.to(device))
+    else:
+        wan = wan.to(device=device, dtype=dtype).eval().requires_grad_(False)
     flash = flash.to(device=device, dtype=dtype).eval().requires_grad_(False)
     return wan, flash

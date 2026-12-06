@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
+
 import torch
 
 from ..checkpoints import load_checkpoints
 from ..models.wan.fp8 import convert_wan_fp8, release_cross_attention_kv
+from ..models.wan.offload import WanBlockStreamer, one_block_at_a_time
 from ..models.wan.sampling import WanVSRPipeline
 from .streaming import CollaborativeFrameStream
 
@@ -24,21 +28,30 @@ def build_stream(
     kv_cache="auto",
     kv_cache_dtype="native",
     wan_weights="bf16",
+    wan_offload=False,
 ) -> CollaborativeFrameStream:
     """Load both models and return a stream whose ``frames()`` can be called per video.
 
     The options mean what the CLI options of the same names mean. ``stream.scale``
     is the factor of the checkpoints (4 or 2) and ``stream.wan_weights`` the
     weights in use: ``bf16`` when FP8 was requested but is unavailable.
+    ``wan_offload`` keeps the Wan block weights in host memory and streams them to the
+    GPU block by block (``stream.wan.block_streamer``); the output is unchanged.
     """
     if wan_weights not in ("bf16", "fp8"):
         raise ValueError("wan_weights must be bf16 or fp8.")
     if wan_weights == "fp8" and dtype != "bf16":
         raise ValueError("--wan-weights fp8 requires --dtype bf16.")
     device = torch.device(device)
+    if wan_offload and device.type != "cuda":
+        raise ValueError("--wan-offload requires a CUDA device.")
     compute_dtype = DTYPES[dtype]
     wan, flash = load_checkpoints(
-        wan_checkpoint, flash_checkpoint, device=device, dtype=compute_dtype
+        wan_checkpoint,
+        flash_checkpoint,
+        device=device,
+        dtype=compute_dtype,
+        wan_blocks_on_host=wan_offload,
     )
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
@@ -51,13 +64,30 @@ def build_stream(
             "kv_cache_window_size": wan.temporal_context_frames,
         },
     )
-    sampler.prepare_streaming(
-        model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
-    )
+    with one_block_at_a_time(wan.blocks, device) if wan_offload else contextlib.nullcontext():
+        sampler.prepare_streaming(
+            model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
+        )
     # The text K/V are cached now, so their projections can leave the GPU.
     release_cross_attention_kv(wan)
+    if wan_offload:
+        # They still point into the mapped checkpoint file, which would stay resident.
+        for block in wan.blocks:
+            for tensor in itertools.chain(
+                block.attn2.to_k.parameters(), block.attn2.to_v.parameters()
+            ):
+                tensor.data = tensor.data.clone()
     # FP8 comes last: a later dtype cast would turn the weights back.
-    resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
+    resolved_weights = (
+        "fp8"
+        if wan_weights == "fp8" and convert_wan_fp8(wan, blocks_on_host=wan_offload)
+        else "bf16"
+    )
+    if wan_offload:
+        # After FP8: the streamer copies the weights as they are and never casts them.
+        wan.block_streamer = WanBlockStreamer(
+            wan.blocks, device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v)
+        )
     stream = CollaborativeFrameStream(
         wan_model=wan,
         flash_model=flash,
