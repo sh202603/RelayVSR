@@ -23,28 +23,23 @@ _ALIGN = 512  # what the CUDA caching allocator guarantees, so kernels see the s
 
 
 @contextlib.contextmanager
-def one_block_at_a_time(blocks: nn.ModuleList, device: torch.device):
-    """Run host-resident blocks by moving each to ``device`` for its own forward only.
+def blocks_from_checkpoint(blocks: nn.ModuleList, reader, device, dtype, finish):
+    """Fill each empty block from ``reader`` just before its forward; then ``finish(block)``.
 
-    Synchronous and slow; meant for the one-off pass that builds the text cache. The
-    host tensors are put back afterwards instead of copied back, so the host keeps one
-    copy of the weights.
+    Meant for the one pass that builds the text cache: ``finish`` gets the block with its
+    weights on the GPU and must take them off it, so that one block is there at a time.
     """
-    host = {}
 
-    def load(module, args):
-        host[module] = [(t, t.data) for t in block_tensors(module)]
-        for t, data in host[module]:
-            t.data = data.to(device)
+    def hook(index):
+        def load(module, args):
+            module.load_state_dict(reader.read(index, device, dtype), strict=True, assign=True)
 
-    def unload(module, args, output):
-        for t, data in host.pop(module):
-            t.data = data
+        return load
 
     handles = []
-    for block in blocks:
-        handles.append(block.register_forward_pre_hook(load))
-        handles.append(block.register_forward_hook(unload))
+    for index, block in enumerate(blocks):
+        handles.append(block.register_forward_pre_hook(hook(index)))
+        handles.append(block.register_forward_hook(lambda module, args, output: finish(module)))
     try:
         yield
     finally:
@@ -80,49 +75,47 @@ def _views(flat: torch.Tensor, tensors, offsets) -> list[torch.Tensor]:
 
 
 class WanBlockStreamer:
-    """Streams the weights of ``blocks`` through two GPU slots; see the module docstring.
+    """Streams the weights of blocks through two GPU slots; see the module docstring.
 
+    ``pack(block)`` moves the weights of one block, wherever they are, into page-locked
+    host memory; ``start(blocks)`` then installs the streaming once every block is packed.
     ``skip(block)`` names submodules that stay where they are (the text K/V projections,
-    which are idle after the text cache is built). ``prepare(block)``, if given, runs on
-    each block while its weights are on the GPU, just before they are packed (the FP8
-    conversion): the result goes from the GPU straight into the host buffer, with no
-    intermediate copy in pageable memory. Blocks may run in any order; in order, every
-    copy overlaps the computation of the block before.
+    which are idle after the text cache is built). Blocks may run in any order; in order,
+    every copy overlaps the computation of the block before.
     """
 
-    def __init__(
-        self, blocks: nn.ModuleList, device: torch.device, skip=lambda block: (), prepare=None
-    ):
+    def __init__(self, device: torch.device, skip=lambda block: ()):
         self.device = torch.device(device)
+        self.skip = skip
         self.pinned = True
-        self.tensors, self.sizes, self.host, self.host_views, layouts = [], [], [], [], []
-        for block in blocks:
-            if prepare is not None:
-                for t in block_tensors(block, tuple(skip(block))):
-                    t.data = t.data.to(self.device)
-                prepare(block)
-            # After prepare, which may have replaced modules and so tensors.
-            ts = block_tensors(block, tuple(skip(block)))
-            offsets, size = _layout(ts)
-            flat = self._host_memory(size)
-            views = _views(flat, ts, offsets)
-            for t, view in zip(ts, views):
-                view.copy_(t)
-                # The original storage goes away once nothing else refers to it.
-                t.data = view
-            self.tensors.append(ts)
-            self.sizes.append(size)
-            self.host.append(flat)
-            self.host_views.append(views)
-            layouts.append((offsets, size))
+        self.tensors, self.layouts, self.host, self.host_views = [], [], [], []
+
+    def pack(self, block: nn.Module) -> None:
+        ts = block_tensors(block, tuple(self.skip(block)))
+        offsets, size = _layout(ts)
+        flat = self._host_memory(size)
+        views = _views(flat, ts, offsets)
+        for t, view in zip(ts, views):
+            view.copy_(t)
+            # The original storage goes away once nothing else refers to it.
+            t.data = view
+        self.tensors.append(ts)
+        self.layouts.append((offsets, size))
+        self.host.append(flat)
+        self.host_views.append(views)
+
+    def start(self, blocks: nn.ModuleList) -> None:
+        if len(self.tensors) != len(blocks):
+            raise RuntimeError("Every block must be packed before streaming starts.")
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        slot_size = max(size for _, size in layouts)
+        self.sizes = [size for _, size in self.layouts]
+        slot_size = max(self.sizes)
         self.slots = [
             torch.empty(slot_size, dtype=torch.uint8, device=self.device) for _ in range(2)
         ]
         self.slot_views = [
-            [_views(slot, ts, offsets) for ts, (offsets, _) in zip(self.tensors, layouts)]
+            [_views(slot, ts, offsets) for ts, (offsets, _) in zip(self.tensors, self.layouts)]
             for slot in self.slots
         ]
         main = torch.cuda.current_stream(self.device)
@@ -149,7 +142,7 @@ class WanBlockStreamer:
             warnings.warn(
                 f"Wan weight streaming could not lock host memory ({error}); "
                 "using pageable memory, which is slower.",
-                stacklevel=4,
+                stacklevel=2,
             )
             self.pinned = False
             return torch.empty(size, dtype=torch.uint8)

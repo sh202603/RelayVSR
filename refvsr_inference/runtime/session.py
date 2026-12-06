@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import itertools
-
 import torch
 
 from ..checkpoints import load_checkpoints
@@ -14,7 +11,7 @@ from ..models.wan.fp8 import (
     fp8_available,
     release_cross_attention_kv,
 )
-from ..models.wan.offload import WanBlockStreamer, one_block_at_a_time
+from ..models.wan.offload import WanBlockStreamer, blocks_from_checkpoint
 from ..models.wan.sampling import WanVSRPipeline
 from .streaming import CollaborativeFrameStream
 
@@ -69,31 +66,41 @@ def build_stream(
             "kv_cache_window_size": wan.temporal_context_frames,
         },
     )
-    with one_block_at_a_time(wan.blocks, device) if wan_offload else contextlib.nullcontext():
+    if wan_offload:
+        # One pass over the blocks: each is read from the file, builds its part of the text
+        # cache, becomes FP8 if asked (still last, with no cast after it) and is packed into
+        # host memory, so that a single block is ever outside the locked host buffer.
+        fp8 = wan_weights == "fp8" and fp8_available(wan)
+        streamer = WanBlockStreamer(device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v))
+
+        def finish(block):
+            # The text K/V are cached now, so their projections can leave the GPU.
+            block.attn2.to_k.to("cpu")
+            block.attn2.to_v.to("cpu")
+            if fp8:
+                convert_block_fp8(block)
+            streamer.pack(block)
+
+        reader = wan.block_reader
+        with blocks_from_checkpoint(wan.blocks, reader, device, compute_dtype, finish):
+            sampler.prepare_streaming(
+                model=wan,
+                prompt_embeds=wan.prompt_embeds,
+                device=device,
+                compute_dtype=compute_dtype,
+            )
+        reader.close()
+        del wan.block_reader
+        streamer.start(wan.blocks)
+        wan.block_streamer = streamer
+        resolved_weights = "fp8" if fp8 else "bf16"
+    else:
         sampler.prepare_streaming(
             model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
         )
-    # The text K/V are cached now, so their projections can leave the GPU.
-    release_cross_attention_kv(wan)
-    if wan_offload:
-        # They still point into the mapped checkpoint file, which would stay resident.
-        for block in wan.blocks:
-            for tensor in itertools.chain(
-                block.attn2.to_k.parameters(), block.attn2.to_v.parameters()
-            ):
-                tensor.data = tensor.data.clone()
-    # FP8 comes last: a later dtype cast would turn the weights back.
-    if wan_offload:
-        # The streamer converts each block on the GPU and copies it to the host as it is.
-        fp8 = wan_weights == "fp8" and fp8_available(wan)
-        wan.block_streamer = WanBlockStreamer(
-            wan.blocks,
-            device,
-            skip=lambda block: (block.attn2.to_k, block.attn2.to_v),
-            prepare=convert_block_fp8 if fp8 else None,
-        )
-        resolved_weights = "fp8" if fp8 else "bf16"
-    else:
+        # The text K/V are cached now, so their projections can leave the GPU.
+        release_cross_attention_kv(wan)
+        # FP8 comes last: a later dtype cast would turn the weights back.
         resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
     stream = CollaborativeFrameStream(
         wan_model=wan,
