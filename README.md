@@ -26,8 +26,8 @@ the frames are identical to upstream.
 - **960×540 → 3840×2160 on a 16 GB GPU**: the Wan K/V cache can live in host
   memory, which upstream keeps on the GPU (about 25 GB in total at this size).
   See [Memory](#memory).
-- **Optional FP8 weights and int8 cache**: less VRAM and faster keyframes, with
-  a slightly different output.
+- **Optional FP8 weights and int8 cache**: FP8 weights make the keyframes
+  faster and both use less memory, with a slightly different output.
 - **Optional weight streaming**: `--wan-offload` keeps the Wan weights in host
   memory, which brings the peak VRAM at 4K output from about 11.3 GiB to
   3.7 GiB. The output is unchanged.
@@ -39,8 +39,8 @@ the frames are identical to upstream.
 - **Multi-threaded encoding** with `--encode-threads`, and per-stage timings
   and peak VRAM printed after every run.
 
-On an RTX 5080, 960×540 → 4K runs at about 4.6 fps with
-`--wan-weights fp8 --kv-cache gpu --kv-cache-dtype int8 --window-size 32 --encode-threads 0`.
+On an RTX 5080, 960×540 → 4K runs at about 6.4 fps with
+`--wan-weights fp8 --window-size 32 --encode-threads 0`.
 
 ![RelayVSR overview from the paper](assets/intro-figure.png)
 
@@ -123,8 +123,9 @@ temporal RoPE. Override either path with `--wan-checkpoint` or `--flash-checkpoi
 - `--max-frames 100`: process at most 100 frames.
 - `--dtype bf16`: inference precision; `fp16` and `fp32` are also supported.
 - `--encode-threads 0`: x264 threads; 0 lets the encoder choose. The default
-  of 1 is the slowest but matches upstream; at 4K output, more threads roughly
-  double the overall speed. The encoded bitstream depends on the thread count.
+  of 1 is the slowest but matches upstream; at 4K output, more threads make
+  the run 1.5 to 2 times as fast. The encoded bitstream depends on the thread
+  count.
 - `--overwrite`: replace an existing output.
 - `--no-audio`: do not copy the input audio.
 
@@ -165,16 +166,17 @@ timings and peak VRAM when it ends.
   peak VRAM at 4K output goes from 11.3 to 3.7 GiB (from 7.3 to 3.5 GiB with
   FP8). The freed VRAM can make `auto` place the K/V cache on the GPU; pass
   `--kv-cache cpu` to keep VRAM low. If the RAM cannot be locked, a warning is
-  printed and each keyframe takes about twice as long.
+  printed and each keyframe takes about half a second longer (a quarter of a
+  second with FP8).
 - `--kv-cache-dtype int8`: store the cache as int8, halving it.
 - `--wan-weights fp8`: run the Wan block linears in FP8, roughly halving the
   weights on the GPU and speeding up each keyframe. Needs an RTX 40 series or
   newer GPU and `--dtype bf16`; otherwise it falls back to bf16 with a warning.
 
 The last two change the output slightly, so they are off by default. On a 16 GB
-GPU at 4K output, `--wan-weights fp8 --kv-cache gpu --kv-cache-dtype int8` is the
-fastest combination and `--wan-weights fp8 --kv-cache cpu --wan-offload` uses
-the least VRAM.
+GPU at 4K output, `--wan-weights fp8` is the fastest; adding
+`--kv-cache gpu --kv-cache-dtype int8` uses 5 GiB more VRAM for about the same
+speed. `--wan-weights fp8 --kv-cache cpu --wan-offload` uses the least VRAM.
 
 ## Long videos
 
