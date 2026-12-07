@@ -1587,7 +1587,10 @@ class WanTransformer3DModel(
             rotary_emb = self.rope(hidden_states)
 
         hidden_states = self.patch_embedding(hidden_states)
-        hidden_states = hidden_states.flatten(2).transpose(1, 2)
+        # Copy out of the transposed view. The element-wise steps of a block keep the
+        # layout of their first operand, so every block would otherwise read and write
+        # the residual stream against its memory order. The values are the same.
+        hidden_states = hidden_states.flatten(2).transpose(1, 2).contiguous()
         if use_lq_condition:
             if lq_videos is None:
                 raise ValueError("lq_videos is required when use_lq_condition=True.")
