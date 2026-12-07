@@ -52,6 +52,8 @@ from torch.nn.attention.flex_attention import (
 )
 
 from refvsr_inference.host_memory import locked_empty
+from refvsr_inference.models.wan.elementwise import gated_residual as _gated_residual
+from refvsr_inference.models.wan.elementwise import modulate as _modulate
 from refvsr_inference.models.wan.rotary import apply_wan_rotary as _apply_wan_rotary
 from refvsr_inference.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention
 
@@ -938,9 +940,9 @@ class WanTransformerBlock(nn.Module):
         c_gate_msa = c_gate_msa.squeeze(2)
 
         # 1. Self-attention
-        norm_hidden_states = (
-            self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa
-        ).type_as(hidden_states)
+        norm_hidden_states = _modulate(
+            self.norm1(hidden_states.float()), 1 + scale_msa, shift_msa, hidden_states
+        )
         attn_output = self.attn1(
             norm_hidden_states,
             None,
@@ -949,7 +951,7 @@ class WanTransformerBlock(nn.Module):
             block_mask,
             self_attn_cache=self_attn_cache,
         )
-        hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+        hidden_states = _gated_residual(hidden_states, attn_output, gate_msa)
 
         # 2. Cross-attention
         norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
@@ -963,13 +965,12 @@ class WanTransformerBlock(nn.Module):
         hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = (
-            self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa
-        ).type_as(hidden_states)
-        ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(
-            hidden_states
+        norm_hidden_states = _modulate(
+            self.norm3(hidden_states.float()), 1 + c_scale_msa, c_shift_msa, hidden_states
         )
+        ff_output = self.ffn(norm_hidden_states)
+        # The half-precision update converts to fp32 exactly, as ``ff_output.float()`` did.
+        hidden_states = _gated_residual(hidden_states, ff_output, c_gate_msa)
 
         return hidden_states
 
@@ -1587,7 +1588,10 @@ class WanTransformer3DModel(
             rotary_emb = self.rope(hidden_states)
 
         hidden_states = self.patch_embedding(hidden_states)
-        hidden_states = hidden_states.flatten(2).transpose(1, 2)
+        # Copy out of the transposed view. The element-wise steps of a block keep the
+        # layout of their first operand, so every block would otherwise read and write
+        # the residual stream against its memory order. The values are the same.
+        hidden_states = hidden_states.flatten(2).transpose(1, 2).contiguous()
         if use_lq_condition:
             if lq_videos is None:
                 raise ValueError("lq_videos is required when use_lq_condition=True.")
