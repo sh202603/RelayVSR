@@ -52,10 +52,17 @@ from torch.nn.attention.flex_attention import (
 )
 
 from refvsr_inference.host_memory import locked_empty
+from refvsr_inference.models.int8_linear import quantize_layer_norm
 from refvsr_inference.models.wan.elementwise import gated_residual as _gated_residual
 from refvsr_inference.models.wan.elementwise import modulate as _modulate
 from refvsr_inference.models.wan.rotary import apply_wan_rotary as _apply_wan_rotary
-from refvsr_inference.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention
+from refvsr_inference.models.wan.rotary import rotate_quantize
+from refvsr_inference.models.wan.spatial_attention import (
+    SpatialAttentionSpec,
+    spatial_attention,
+    spatial_attention_int8,
+    tile_attention_int8,
+)
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -458,6 +465,17 @@ class WanAttnProcessor:
             if not isinstance(rotary_emb, WanStreamingRotaryEmbedding):
                 raise ValueError("Streaming cache requires separate Q/K rotary positions.")
             key, value = self_attn_cache.update(key, value, rotary_emb.frame_index)
+            # A frame no larger than the window has no spec and keeps the native attention.
+            if attn.int8_attention and isinstance(block_mask, SpatialAttentionSpec):
+                attend = tile_attention_int8 if attn.tile_attention else spatial_attention_int8
+                hidden_states = attend(
+                    *rotate_quantize(query, rotary_emb.query),
+                    *rotate_quantize(key, rotary_emb.key),
+                    value,
+                    block_mask,
+                    query.dtype,
+                )
+                return attn.to_out[1](attn.to_out[0](hidden_states.flatten(2, 3)))
             query = _apply_wan_rotary(query, rotary_emb.query)
             key = _apply_wan_rotary(key, rotary_emb.key)
         elif rotary_emb is not None:
@@ -601,6 +619,8 @@ def _validate_attention_config(
 class WanAttention(torch.nn.Module, AttentionModuleMixin):
     _default_processor_cls = WanAttnProcessor
     _available_processors = [WanAttnProcessor]
+    int8_attention = False  # both set by WanTransformer3DModel.use_int8_attention
+    tile_attention = False
 
     def __init__(
         self,
@@ -865,6 +885,8 @@ class WanRotaryPosEmbed(nn.Module):
 
 @maybe_allow_in_graph
 class WanTransformerBlock(nn.Module):
+    int8_linear = False  # set by int8_linear.convert_block_int8
+
     def __init__(
         self,
         dim: int,
@@ -906,6 +928,22 @@ class WanTransformerBlock(nn.Module):
 
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
 
+    def _normalize(self, norm, hidden_states, scale=None, shift=None):
+        """``norm`` and its modulation, in the dtype of ``hidden_states``. With INT8 linears
+        the same kernel also quantizes the result, which is their input."""
+        if self.int8_linear:
+            if hidden_states.shape[0] != 1 or (scale is not None and scale.shape[1] != 1):
+                raise ValueError("INT8 Wan weights support one streaming frame at a time.")
+            if scale is None:
+                factor, add = norm.weight.float(), norm.bias.float()
+            else:
+                factor, add = (1 + scale).reshape(-1), shift.reshape(-1).contiguous()
+            return quantize_layer_norm(hidden_states, norm.eps, factor, add)
+        normed = norm(hidden_states.float())
+        if scale is None:
+            return normed.type_as(hidden_states)
+        return _modulate(normed, 1 + scale, shift, hidden_states)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -940,9 +978,7 @@ class WanTransformerBlock(nn.Module):
         c_gate_msa = c_gate_msa.squeeze(2)
 
         # 1. Self-attention
-        norm_hidden_states = _modulate(
-            self.norm1(hidden_states.float()), 1 + scale_msa, shift_msa, hidden_states
-        )
+        norm_hidden_states = self._normalize(self.norm1, hidden_states, scale_msa, shift_msa)
         attn_output = self.attn1(
             norm_hidden_states,
             None,
@@ -954,7 +990,7 @@ class WanTransformerBlock(nn.Module):
         hidden_states = _gated_residual(hidden_states, attn_output, gate_msa)
 
         # 2. Cross-attention
-        norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
+        norm_hidden_states = self._normalize(self.norm2, hidden_states)
         attn_output = self.attn2(
             norm_hidden_states,
             encoder_hidden_states,
@@ -965,9 +1001,7 @@ class WanTransformerBlock(nn.Module):
         hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = _modulate(
-            self.norm3(hidden_states.float()), 1 + c_scale_msa, c_shift_msa, hidden_states
-        )
+        norm_hidden_states = self._normalize(self.norm3, hidden_states, c_scale_msa, c_shift_msa)
         ff_output = self.ffn(norm_hidden_states)
         # The half-precision update converts to fp32 exactly, as ``ff_output.float()`` did.
         hidden_states = _gated_residual(hidden_states, ff_output, c_gate_msa)
@@ -1343,6 +1377,15 @@ class WanTransformer3DModel(
             _compile=False,
             device=device,
         )
+
+    def use_int8_attention(self, *, tiles: bool = False) -> None:
+        """Streaming on CUDA: INT8 Q/K and FP16 P/V in the spatial self-attention.
+
+        With ``tiles`` the queries of a 4 x 16 tile share one window instead of having one
+        each. Both change the output slightly.
+        """
+        for block in self.blocks:
+            block.attn1.int8_attention, block.attn1.tile_attention = True, tiles
 
     def build_lq_proj(self, upscale_factor: int = 4):
         from .lq_proj import LQ4xProj

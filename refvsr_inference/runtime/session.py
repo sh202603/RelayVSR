@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from ..checkpoints import load_checkpoints
+from ..models.int8_linear import convert_block_int8, convert_wan_int8
 from ..models.wan.fp8 import (
     convert_block_fp8,
     convert_wan_fp8,
@@ -31,6 +32,12 @@ def build_stream(
     kv_cache_dtype="native",
     wan_weights="bf16",
     wan_offload=False,
+    wan_attention="native",
+    wan_attention_range="full",
+    flash_weights="native",
+    flash_attention="native",
+    flash_attention_range="full",
+    flash_overlap="decode",
 ) -> CollaborativeFrameStream:
     """Load both models and return a stream whose ``frames()`` can be called per video.
 
@@ -40,11 +47,31 @@ def build_stream(
     ``wan_offload`` keeps the Wan block weights in host memory and streams them to the
     GPU block by block (``stream.wan.block_streamer``); the output is unchanged.
     """
-    if wan_weights not in ("bf16", "fp8"):
-        raise ValueError("wan_weights must be bf16 or fp8.")
+    if wan_weights not in ("bf16", "fp8", "int8"):
+        raise ValueError("wan_weights must be bf16, fp8 or int8.")
+    for name, value, choices in (
+        ("wan_attention", wan_attention, ("native", "int8")),
+        ("wan_attention_range", wan_attention_range, ("full", "tile")),
+        ("flash_weights", flash_weights, ("native", "int8")),
+        ("flash_attention", flash_attention, ("native", "int8")),
+        ("flash_attention_range", flash_attention_range, ("full", "tile")),
+        ("flash_overlap", flash_overlap, ("decode", "reuse")),
+    ):
+        if value not in choices:
+            raise ValueError(f"{name} must be {' or '.join(choices)}.")
+    if wan_attention_range == "tile" and wan_attention != "int8":
+        raise ValueError("--wan-attention-range tile requires --wan-attention int8.")
+    if flash_attention_range == "tile" and "native" in (flash_weights, flash_attention):
+        raise ValueError(
+            "--flash-attention-range tile requires --flash-weights int8 and --flash-attention int8."
+        )
     if wan_weights == "fp8" and dtype != "bf16":
         raise ValueError("--wan-weights fp8 requires --dtype bf16.")
     device = torch.device(device)
+    if "int8" in (wan_weights, wan_attention, flash_weights, flash_attention) and (
+        dtype != "bf16" or device.type != "cuda"
+    ):
+        raise ValueError("The INT8 weights and attention require a CUDA device and --dtype bf16.")
     if wan_offload and device.type != "cuda":
         raise ValueError("--wan-offload requires a CUDA device.")
     compute_dtype = DTYPES[dtype]
@@ -68,7 +95,7 @@ def build_stream(
     )
     if wan_offload:
         # One pass over the blocks: each is read from the file, builds its part of the text
-        # cache, becomes FP8 if asked (still last, with no cast after it) and is packed into
+        # cache, becomes FP8 or INT8 if asked (still last, with no cast after it) and is packed into
         # host memory, so that a single block is ever outside the locked host buffer.
         fp8 = wan_weights == "fp8" and fp8_available(wan)
         streamer = WanBlockStreamer(device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v))
@@ -79,6 +106,8 @@ def build_stream(
             block.attn2.to_v.to("cpu")
             if fp8:
                 convert_block_fp8(block)
+            elif wan_weights == "int8":
+                convert_block_int8(block)
             streamer.pack(block)
 
         reader = wan.block_reader
@@ -93,15 +122,29 @@ def build_stream(
         del wan.block_reader
         streamer.start(wan.blocks)
         wan.block_streamer = streamer
-        resolved_weights = "fp8" if fp8 else "bf16"
+        resolved_weights = "bf16" if wan_weights == "fp8" and not fp8 else wan_weights
     else:
         sampler.prepare_streaming(
             model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
         )
         # The text K/V are cached now, so their projections can leave the GPU.
         release_cross_attention_kv(wan)
-        # FP8 comes last: a later dtype cast would turn the weights back.
-        resolved_weights = "fp8" if wan_weights == "fp8" and convert_wan_fp8(wan) else "bf16"
+        # The conversion comes last: a later dtype cast would turn the weights back.
+        resolved_weights = wan_weights
+        if wan_weights == "int8":
+            convert_wan_int8(wan)
+        elif wan_weights == "fp8" and not convert_wan_fp8(wan):
+            resolved_weights = "bf16"
+    if wan_attention == "int8":
+        wan.use_int8_attention(tiles=wan_attention_range == "tile")
+    if flash_weights == "int8":
+        flash.use_int8_linear()
+    if flash_attention == "int8":
+        flash.use_int8_attention()
+        if flash_attention_range == "tile":
+            flash.use_tile_attention()
+        # Last: it records the kernels chosen above.
+        flash.use_frame_graph()
     stream = CollaborativeFrameStream(
         wan_model=wan,
         flash_model=flash,
@@ -113,6 +156,7 @@ def build_stream(
         seed=seed,
         wan_kv_cache=kv_cache,
         wan_kv_cache_dtype=kv_cache_dtype,
+        reuse_history=flash_overlap == "reuse",
     )
     stream.wan_weights = resolved_weights
     return stream

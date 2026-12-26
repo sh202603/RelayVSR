@@ -98,3 +98,67 @@ def apply_wan_rotary(hidden_states, rotary_emb):
             enable_fp_fusion=False,
         )
     return out
+
+
+# Adapted from https://github.com/qlmq/RelayVSR (Apache-2.0).
+@triton.jit(do_not_specialize=["T"])
+def _rotate_quantize(
+    X, COS, SIN, OUT, SCALE, T, H, x_batch_stride, x_token_stride, x_head_stride, table_stride,
+    HALF: tl.constexpr, BT: tl.constexpr,
+):
+    batch = tl.program_id(1).to(tl.int64)
+    rows = (tl.program_id(0) * BT + tl.arange(0, BT)).to(tl.int64)
+    tokens = rows[:, None]
+    pairs = 2 * tl.arange(0, HALF)[None, :]
+    valid = tokens < T
+    cosine = tl.load(COS + tokens * table_stride + pairs, valid, 0.0)
+    sine = tl.load(SIN + tokens * table_stride + pairs + 1, valid, 0.0)
+    source = X + batch * x_batch_stride + tokens * x_token_stride + pairs
+    target = OUT + (batch * H * T + tokens) * (2 * HALF) + pairs
+    target_scale = SCALE + batch * H * T + rows
+    for _ in range(0, H):
+        first = tl.load(source, valid, 0.0).to(tl.float32)
+        second = tl.load(source + 1, valid, 0.0).to(tl.float32)
+        even = first * cosine - second * sine
+        odd = first * sine + second * cosine
+        largest = tl.maximum(tl.max(tl.abs(even), 1), tl.max(tl.abs(odd), 1))
+        scale = tl.maximum(largest, 1e-12) / 127.0
+        inverse = (1.0 / scale)[:, None]
+        even = even * inverse
+        odd = odd * inverse
+        # Round half away from zero (the conversion truncates).
+        even = tl.where(even >= 0, even + 0.5, even - 0.5)
+        odd = tl.where(odd >= 0, odd + 0.5, odd - 0.5)
+        tl.store(target, even.to(tl.int8), valid)
+        tl.store(target + 1, odd.to(tl.int8), valid)
+        tl.store(target_scale, scale, rows < T)
+        source += x_head_stride
+        target += T * (2 * HALF)
+        target_scale += T
+
+
+def rotate_quantize(tensor, rotary_emb):
+    """tensor [B,T,H,D] rotated and quantized: (INT8 [B,H,T,D], FP32 scales [B,H,T])."""
+    cosines, sines = (table.contiguous() for table in rotary_emb)
+    batch, tokens, heads, dim = tensor.shape
+    if (
+        batch != 1
+        or not tensor.is_cuda
+        or tensor.dtype not in (torch.bfloat16, torch.float16)
+        or tensor.stride(-1) != 1
+        or dim & (dim - 1)
+        or cosines.dtype != torch.float32
+        or tuple(cosines.shape) != (1, tokens, 1, dim)
+        or cosines.shape != sines.shape
+    ):
+        raise ValueError("INT8 Wan attention: unexpected queries, keys or rotary tables.")
+    output = torch.empty((batch, heads, tokens, dim), dtype=torch.int8, device=tensor.device)
+    block_tokens = 16
+    scales = torch.empty((batch, heads, tokens), dtype=torch.float32, device=tensor.device)
+    with torch.cuda.device(tensor.device):
+        _rotate_quantize[(triton.cdiv(tokens, block_tokens), batch)](
+            tensor, cosines, sines, output, scales, tokens, heads,
+            tensor.stride(0), tensor.stride(1), tensor.stride(2), dim,
+            dim // 2, block_tokens, num_warps=4,
+        )
+    return output, scales

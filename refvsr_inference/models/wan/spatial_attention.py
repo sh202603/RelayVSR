@@ -1,3 +1,4 @@
+# The INT8 and tile variants are adapted from https://github.com/qlmq/RelayVSR (Apache-2.0).
 """Exact boundary-preserving spatial attention for inference on CUDA.
 
 Q/K already carry spatial RoPE and their resolved temporal RoPE. Each program handles a 2-D query
@@ -59,6 +60,8 @@ def _spatial_forward(
     K,
     V,
     OUT,
+    Q_SCALE,
+    K_SCALE,
     qs0: tl.constexpr,
     qs1: tl.constexpr,
     qs2: tl.constexpr,
@@ -86,6 +89,7 @@ def _spatial_forward(
     BN: tl.constexpr,
     COLS: tl.constexpr,
     ROWS: tl.constexpr,
+    INT8: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     segment = tl.program_id(1)
@@ -106,6 +110,10 @@ def _spatial_forward(
         valid_q[:, None],
         0,
     )
+    if INT8:
+        q_scales = Q_SCALE + (batch * HEADS + head) * FRAMES * HEIGHT * WIDTH
+        q_scale = tl.load(q_scales + qi, valid_q, 0.0) * SCALE
+        k_scales = K_SCALE + (batch * HEADS + head) * KEY_FRAMES * HEIGHT * WIDTH
     acc = tl.full((BM, DIM), 0, tl.float32)
     maximum = tl.full((BM,), -float("inf"), tl.float32)
     denominator = tl.full((BM,), 0, tl.float32)
@@ -124,7 +132,12 @@ def _spatial_forward(
                 valid_k[None, :],
                 0,
             )
-            scores = tl.dot(q, k).to(tl.float32) * SCALE
+            if INT8:
+                # One scale per token: the integer dot products are exact.
+                k_scale = tl.load(k_scales + ki, valid_k, 0.0)
+                scores = tl.dot(q, k).to(tl.float32) * (q_scale[:, None] * k_scale[None, :])
+            else:
+                scores = tl.dot(q, k).to(tl.float32) * SCALE
             allowed = (
                 valid_k[None, :]
                 & (ky[None, :] >= top[:, None])
@@ -143,7 +156,12 @@ def _spatial_forward(
                 0,
             )
             acc = acc * correction[:, None]
-            acc += tl.dot(probabilities.to(v.dtype), v)
+            if INT8:  # FP16 sums within a key block, FP32 across blocks
+                acc += tl.dot(
+                    probabilities.to(tl.float16), v.to(tl.float16), out_dtype=tl.float16
+                ).to(tl.float32)
+            else:
+                acc += tl.dot(probabilities.to(v.dtype), v)
             denominator = denominator * correction + tl.sum(probabilities, 1)
             maximum = new_max
     output = acc / denominator[:, None]
@@ -160,12 +178,128 @@ def spatial_attention(query, key, value, spec: SpatialAttentionSpec):
         raise RuntimeError("Spatial Triton attention is inference-only")
     if not query.is_cuda or query.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("Spatial Triton attention requires CUDA BF16/FP16")
+    if key.dtype != value.dtype:
+        raise ValueError("Spatial attention requires matching batch, heads, dtype and device")
+    return _launch(query, key, value, spec, query.dtype)
+
+
+def spatial_attention_int8(query, query_scale, key, key_scale, value, spec, dtype):
+    """spatial_attention with INT8 Q/K [B,heads,T*H*W,dim] and FP32 scales
+    [B,heads,T*H*W] (see rotary.rotate_quantize) and BF16/FP16 V
+    [B,T*H*W,heads,dim]; the output in ``dtype``. Not bit-identical."""
+    if query.dtype != torch.int8 or value.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("INT8 spatial attention requires INT8 Q/K and BF16/FP16 V")
+    if any(
+        not scale.is_contiguous() or scale.shape != tensor.shape[:3] or not tensor.is_contiguous()
+        for tensor, scale in ((query, query_scale), (key, key_scale))
+    ):
+        raise ValueError("INT8 spatial attention: unexpected Q/K or scales")
+    return _launch(
+        query.transpose(1, 2), key.transpose(1, 2), value, spec, dtype, query_scale, key_scale
+    )
+
+
+@triton.jit(do_not_specialize=["KEY_FRAMES", "HEIGHT", "WIDTH"])
+def _tile_forward(
+    Q, Q_SCALE, K, K_SCALE, V, OUT, v_token_stride, v_head_stride,
+    KEY_FRAMES, HEIGHT, WIDTH,
+    WH: tl.constexpr, WW: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr,
+    BH: tl.constexpr, BW: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+):
+    """One query frame; every query of a tile attends to the same window."""
+    n = HEIGHT * WIDTH
+    head = tl.program_id(2)
+    tile_y, tile_x = tl.program_id(0) * BH, tl.program_id(1) * BW
+    index = tl.arange(0, BM)
+    qy, qx = tile_y + index // BW, tile_x + index % BW
+    valid_q = (qy < HEIGHT) & (qx < WIDTH)
+    qi = tl.where(valid_q, qy * WIDTH + qx, 0)
+    # Around the tile's centre, inside the frame.
+    top = tl.minimum(tl.maximum(tile_y + BH // 2 - WH // 2, 0), HEIGHT - WH)
+    left = tl.minimum(tl.maximum(tile_x + BW // 2 - WW // 2, 0), WIDTH - WW)
+    d = tl.arange(0, DIM)
+    q = tl.load(Q + (head * n + qi[:, None]) * DIM + d[None, :], valid_q[:, None], 0)
+    softmax_scale: tl.constexpr = DIM**-0.5 * 1.4426950408889634  # for exp2
+    q_scale = tl.load(Q_SCALE + head * n + qi, valid_q, 0.0) * softmax_scale
+    acc = tl.full((BM, DIM), 0, tl.float32)
+    maximum = tl.full((BM,), -float("inf"), tl.float32)
+    denominator = tl.full((BM,), 0, tl.float32)
+    for frame in range(0, KEY_FRAMES):
+        for block in range(0, tl.cdiv(WH * WW, BN)):
+            p = block * BN + tl.arange(0, BN)
+            valid_k = p < WH * WW
+            token = frame * n + (top + p // WW) * WIDTH + left + p % WW
+            token = tl.where(valid_k, token, 0)
+            ki = head * KEY_FRAMES * n + token
+            k = tl.load(K + ki[None, :] * DIM + d[:, None], valid_k[None, :], 0)
+            k_scale = tl.load(K_SCALE + ki, valid_k, 0.0)
+            # One scale per token: the integer dot products are exact.
+            scores = tl.dot(q, k).to(tl.float32) * (q_scale[:, None] * k_scale[None, :])
+            scores = tl.where(valid_k[None, :], scores, -float("inf"))
+            new_max = tl.maximum(maximum, tl.max(scores, 1))
+            probabilities = tl.exp2(scores - new_max[:, None])
+            correction = tl.exp2(maximum - new_max)
+            v = tl.load(
+                V + token[:, None] * v_token_stride + head * v_head_stride + d[None, :],
+                valid_k[:, None],
+                0,
+            )
+            # FP16 sums within a block of keys, FP32 across blocks.
+            acc = acc * correction[:, None] + tl.dot(
+                probabilities.to(tl.float16), v.to(tl.float16), out_dtype=tl.float16
+            ).to(tl.float32)
+            denominator = denominator * correction + tl.sum(probabilities, 1)
+            maximum = new_max
+    tl.store(
+        OUT + (qi[:, None] * HEADS + head) * DIM + d[None, :],
+        acc / denominator[:, None],
+        valid_q[:, None],
+    )
+
+
+def tile_attention_int8(query, query_scale, key, key_scale, value, spec, dtype):
+    """spatial_attention_int8 with one window per tile of 4 x 16 queries, centred on the
+    tile instead of on every query: as many keys per query, but a program reads those of
+    one window rather than the union of 64 (22 x 40 tokens per frame instead of 25 x 64).
+    A query sees up to 2 rows and 8 columns less on one side, and more on the other.
+    One compiled kernel serves every frame size of at least one window."""
+    b, heads, n, dim = query.shape
+    height, width, frames = spec.height, spec.width, spec.key_frames
+    if (
+        b != 1
+        or n != height * width
+        or key.shape != (b, heads, frames * n, dim)
+        or value.shape != (b, frames * n, heads, dim)
+        or value.stride(-1) != 1
+        or query.dtype != torch.int8
+        or key.dtype != torch.int8
+        or value.dtype not in (torch.bfloat16, torch.float16)
+        or spec.temporal_window < frames
+        or not all(
+            t.is_cuda and t.is_contiguous() for t in (query, query_scale, key, key_scale)
+        )
+    ):
+        raise ValueError("INT8 tile attention: unexpected tensors.")
+    output = torch.empty((b, n, heads, dim), dtype=dtype, device=query.device)
+    bh, bw, bn = 4, 16, 64
+    grid = (triton.cdiv(height, bh), triton.cdiv(width, bw), heads)
+    with torch.cuda.device(query.device):
+        _tile_forward[grid](
+            query, query_scale, key, key_scale, value, output, value.stride(1), value.stride(2),
+            frames, height, width,
+            WH=min(spec.window_height, height), WW=min(spec.window_width, width),
+            HEADS=heads, DIM=dim, BH=bh, BW=bw, BM=bh * bw, BN=bn,
+            num_warps=4, num_stages=2,
+        )
+    return output
+
+
+def _launch(query, key, value, spec, dtype, query_scale=None, key_scale=None):
     if (
         key.shape != value.shape
         or query.shape[0] != key.shape[0]
         or query.shape[2:] != key.shape[2:]
         or query.dtype != key.dtype
-        or key.dtype != value.dtype
         or query.device != key.device
         or key.device != value.device
     ):
@@ -184,7 +318,7 @@ def spatial_attention(query, key, value, spec: SpatialAttentionSpec):
     wh, ww = min(spec.window_height, spec.height), min(spec.window_width, spec.width)
     if min(wh, ww, spec.temporal_window) <= 0:
         raise ValueError("Spatial and temporal windows must be positive")
-    output = torch.empty_like(query, memory_format=torch.contiguous_format)
+    output = torch.empty(query.shape, dtype=dtype, device=query.device)
     bh, bw, bn = 4, 16, 64
     bm = bh * bw
     cols = triton.next_power_of_2(ww + bw - 1)
@@ -200,6 +334,8 @@ def spatial_attention(query, key, value, spec: SpatialAttentionSpec):
         key,
         value,
         output,
+        query_scale,
+        key_scale,
         *query.stride()[:3],
         *key.stride()[:3],
         *value.stride()[:3],
@@ -221,6 +357,7 @@ def spatial_attention(query, key, value, spec: SpatialAttentionSpec):
         bn,
         cols,
         rows,
+        query_scale is not None,
         num_warps=4,
         num_stages=2,
     )

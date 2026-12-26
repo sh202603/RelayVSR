@@ -28,6 +28,9 @@ the frames are identical to upstream.
   See [Memory](#memory).
 - **Optional FP8 weights and int8 cache**: FP8 weights make the keyframes
   faster and both use less memory, with a slightly different output.
+- **Optional INT8 inference**: `--fast` runs both models in INT8 with shared
+  attention windows, about 3 times as fast before encoding, with a slightly
+  different output. See [Speed](#speed).
 - **Optional weight streaming**: `--wan-offload` keeps the Wan weights in host
   memory, which brings the peak VRAM at 4K output from about 11.3 GiB to
   3.7 GiB. The output is unchanged.
@@ -39,8 +42,8 @@ the frames are identical to upstream.
 - **Multi-threaded encoding** with `--encode-threads`, and per-stage timings
   and peak VRAM printed after every run.
 
-On an RTX 5080, 960×540 → 4K runs at about 6.4 fps with
-`--wan-weights fp8 --window-size 32 --encode-threads 0`.
+On an RTX 5080, 960×540 → 4K runs at about 11.4 fps with
+`--fast --window-size 32 --encode-threads 0`, including decoding and encoding.
 
 ![RelayVSR overview from the paper](assets/intro-figure.png)
 
@@ -150,6 +153,38 @@ prints it when it starts. The two files must be of the same factor. Every other
 option works as with the 4× model. Memory follows the output size: 1920×1080 →
 3840×2160 at 2× needs what 960×540 → 3840×2160 needs at 4×.
 
+## Speed
+
+`--fast` turns on all of the following. Each one changes the output slightly, so
+they are off by default, and they can be combined freely except where noted.
+They need a CUDA device and `--dtype bf16`.
+
+- `--wan-weights int8`, `--flash-weights int8`: INT8 linear layers. The Wan
+  weights take about half the VRAM, as with `fp8`.
+- `--wan-attention int8`, `--flash-attention int8`: INT8 queries and keys in the
+  spatial attention.
+- `--wan-attention-range tile`, `--flash-attention-range tile`: nearby tokens
+  share one attention window instead of having one each. The first needs
+  `--wan-attention int8`, the second both Flash INT8 options.
+- `--flash-overlap reuse`: the last frame of a window is also the first of the
+  next; do not decode it twice.
+
+Model speed on an RTX 5080 from a 720×480 input, `--window-size 16`, without video
+decoding and encoding and after the kernels are compiled:
+
+| Options | 2× (1440×960) | 4× (2880×1920) |
+|---|---|---|
+| default | 32 fps | 9.0 fps |
+| INT8 weights and attention | 53 fps | 16 fps |
+| `--fast` | 85 fps | 27 fps |
+
+Against the ground truth of one 450-frame test clip (720×480 output), `--fast`
+scored 31.96 dB PSNR and 80.2 VMAF at 2× (default: 31.96 and 79.7), and 33.23 dB
+and 77.2 at 4× (default: 33.38 and 78.0).
+
+The first run compiles the kernels, which takes several seconds. The options work
+with `--kv-cache`, `--wan-offload` and `--resume`.
+
 ## Memory
 
 A 16 GB GPU can produce 3840×2160 from 960×540. The run prints per-stage
@@ -173,8 +208,10 @@ timings and peak VRAM when it ends.
   weights on the GPU and speeding up each keyframe. Needs an RTX 40 series or
   newer GPU and `--dtype bf16`; otherwise it falls back to bf16 with a warning.
 
-The last two change the output slightly, so they are off by default. On a 16 GB
-GPU at 4K output, `--wan-weights fp8` is the fastest; adding
+The last two change the output slightly, so they are off by default. `--fast`
+(see [Speed](#speed)) replaces `--wan-weights fp8` and needs about as much VRAM:
+7.2 GiB at 4K output, or 3.4 GiB with `--kv-cache cpu --wan-offload`. Without the
+INT8 options, `--wan-weights fp8` is the fastest on a 16 GB GPU at 4K output; adding
 `--kv-cache gpu --kv-cache-dtype int8` uses 5 GiB more VRAM for about the same
 speed. `--wan-weights fp8 --kv-cache cpu --wan-offload` uses the least VRAM.
 
@@ -209,4 +246,6 @@ Apache-2.0. The Wan implementation retains its upstream copyright notice.
 Acknowledgments: [Diffusers](https://github.com/huggingface/diffusers),
 [Wan](https://github.com/Wan-Video/Wan2.2),
 [FlashVSR](https://github.com/OpenImagingLab/FlashVSR) and
-[flashvsr-sm89-ops](https://github.com/aireet/flashvsr-sm89-ops) (FP8 kernels).
+[flashvsr-sm89-ops](https://github.com/aireet/flashvsr-sm89-ops) (FP8 kernels),
+[qlmq/RelayVSR](https://github.com/qlmq/RelayVSR) (INT8 kernels, tile attention, CUDA graph
+replay and history reuse).
