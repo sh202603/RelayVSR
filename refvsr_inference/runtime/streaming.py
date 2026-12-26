@@ -67,7 +67,11 @@ class CollaborativeFrameStream:
         precompute_rope=True,
         wan_kv_cache="gpu",
         wan_kv_cache_dtype="native",
+        reuse_history=False,
     ):
+        """``reuse_history``: do not decode the first frame of a window, the last one of the
+        window before, a second time; continue from its video K/V instead. This saves one
+        Flash frame per window and changes the output slightly."""
         if wan_kv_cache not in ("gpu", "cpu", "auto"):
             raise ValueError("wan_kv_cache must be gpu, cpu or auto.")
         if wan_kv_cache_dtype not in ("native", "int8"):
@@ -76,6 +80,8 @@ class CollaborativeFrameStream:
             raise ValueError("Collaborative window_size must be at least 2.")
         if flash_model.condition_mode != "endpoints":
             raise ValueError("Collaborative streaming requires endpoint conditions.")
+        if reuse_history and not reuse_endpoint_kv:
+            raise ValueError("reuse_history requires reuse_endpoint_kv.")
         if flash_model.training or wan_model.training:
             raise ValueError("Streaming models must be in eval() mode.")
         self.wan = wan_model
@@ -93,6 +99,7 @@ class CollaborativeFrameStream:
         self.window_size = int(window_size)
         self.seed = seed
         self.reuse_endpoint_kv = reuse_endpoint_kv
+        self.reuse_history = reuse_history
         self.precompute_rope = precompute_rope
         self.wan_kv_cache = wan_kv_cache
         self.wan_kv_cache_dtype = wan_kv_cache_dtype
@@ -148,6 +155,7 @@ class CollaborativeFrameStream:
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
         # Headroom for Wan activations and the Flash decoder, which grows with the output.
         headroom = 2**30 + 320 * (self.scale * padded_height) * (self.scale * padded_width)
+        headroom += self.flash.int8_state_bytes(padded_height, padded_width)
         needed = self.wan_kv_cache_bytes(padded_height, padded_width)
         return "gpu" if needed + headroom <= free else "cpu"
 
@@ -156,6 +164,7 @@ class CollaborativeFrameStream:
         last stream. ``frames()`` calls this itself; call it after a finished stream to
         give the memory back before the next one starts."""
         self._checkpoint_source = None
+        self._window_end_state = None
 
     def checkpoint(self) -> dict:
         """State needed to continue after the frame at the current window end.
@@ -163,7 +172,8 @@ class CollaborativeFrameStream:
         Valid once the frame whose index equals its ``window_end`` has been
         yielded and until the generator is advanced again. Continuing needs
         only the Wan rings, the endpoint latent and the noise generator: Flash
-        restarts its history at every window.
+        restarts its history at every window, unless ``reuse_history`` is set; then
+        its video K/V are included.
         """
         point = getattr(self, "_checkpoint_source", None)
         if point is None:
@@ -171,7 +181,7 @@ class CollaborativeFrameStream:
         index, latent, wan_state, generator = point
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        return {
+        result = {
             "format": "refvsr-stream-v1",
             "frame": index,
             "keyframe_count": self.keyframe_count,
@@ -179,6 +189,11 @@ class CollaborativeFrameStream:
             "generator": None if generator is None else generator[0].get_state().cpu(),
             "wan": wan_state.model_state.export(),
         }
+        if self.reuse_history:
+            if self._window_end_state is None:
+                raise RuntimeError("The current window is not finished.")
+            result["flash"] = self._window_end_state.export_history()
+        return result
 
     @torch.no_grad()
     def frames(
@@ -264,6 +279,13 @@ class CollaborativeFrameStream:
             )
         start = first
         first_window = resume is None
+        state = None
+        if resume is not None and self.reuse_history:
+            if "flash" not in resume:
+                raise ValueError("The stream checkpoint has no Flash history.")
+            state = self.flash.restore_history(
+                resume["flash"], input_height=ph, input_width=pw, device=self.device
+            )
         while True:
             window = [start, *islice(iterator, self.window_size - 1)]
             for offset, packet in enumerate(window):
@@ -279,6 +301,7 @@ class CollaborativeFrameStream:
             else:
                 end_latent, end_prepared = keyframe(end)
             self._checkpoint_source = (end.index, end_latent, wan_state, generator)
+            self._window_end_state = None
             count = max(2, len(window))
             span = DeviceSpan(self.device)
             state = (
@@ -288,12 +311,17 @@ class CollaborativeFrameStream:
                     total_frames=count,
                     input_height=ph,
                     input_width=pw,
+                    history=state if self.reuse_history and not first_window else None,
                 )
                 if self.reuse_endpoint_kv
                 else None
             )
             pending_timings.append(("flash_condition", span.finish()))
             for offset, packet in enumerate(window):
+                # The overlap has already been emitted: only its history matters.
+                overlap = offset == 0 and not first_window
+                if overlap and self.reuse_history:
+                    continue
                 span = DeviceSpan(self.device)
                 native = prepare_lr(packet.rgb, device=self.device, dtype=self.dtype, stride=stride)
                 kwargs = {}
@@ -305,12 +333,15 @@ class CollaborativeFrameStream:
                     }
                 pending_timings.append(("flash_input", span.finish()))
                 span = DeviceSpan(self.device)
-                prediction, state = self.flash.decode_step(native, state, **kwargs)
+                prediction, state = self.flash.decode_step(
+                    native, state, history_only=overlap, **kwargs
+                )
                 pending_timings.append(("flash", span.finish()))
                 if self.capture_state:
                     self.last_flash_state = state
-                # The overlap must update history, but has already been emitted.
-                if first_window or offset:
+                if self.reuse_history and packet is end:
+                    self._window_end_state = state
+                if not overlap:
                     timings = tuple(pending_timings)
                     pending_timings.clear()
                     yield OutputFrame(

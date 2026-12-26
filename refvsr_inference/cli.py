@@ -20,6 +20,17 @@ from refvsr_inference.runtime.resume import SegmentStore, file_fingerprint
 from refvsr_inference.runtime.session import build_stream, to_uint8
 from refvsr_inference.runtime.streaming import InputFrame
 
+# What --fast stands for. Each option changes the output slightly.
+FAST = {
+    "wan_weights": "int8",
+    "wan_attention": "int8",
+    "wan_attention_range": "tile",
+    "flash_weights": "int8",
+    "flash_attention": "int8",
+    "flash_attention_range": "tile",
+    "flash_overlap": "reuse",
+}
+
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
@@ -55,8 +66,36 @@ def parse_args(argv=None):
         help="int8 halves the Wan K/V cache but changes the output slightly",
     )
     parser.add_argument(
-        "--wan-weights", choices=["bf16", "fp8"], default="bf16",
-        help="fp8 halves the Wan block weights on the GPU but changes the output slightly",
+        "--wan-weights", choices=["bf16", "fp8", "int8"], default="bf16",
+        help="fp8 and int8 halve the Wan block weights on the GPU but change the output slightly",
+    )
+    parser.add_argument(
+        "--wan-attention", choices=["native", "int8"], default="native",
+        help="int8 speeds up the keyframes but changes the output slightly",
+    )
+    parser.add_argument(
+        "--wan-attention-range", choices=["full", "tile"], default="full",
+        help="tile: nearby tokens share one window; faster, needs --wan-attention int8",
+    )
+    parser.add_argument(
+        "--flash-weights", choices=["native", "int8"], default="native",
+        help="int8 speeds up every frame but changes the output slightly",
+    )
+    parser.add_argument(
+        "--flash-attention", choices=["native", "int8"], default="native",
+        help="int8 speeds up every frame but changes the output slightly",
+    )
+    parser.add_argument(
+        "--flash-attention-range", choices=["full", "tile"], default="full",
+        help="tile: nearby tokens share one window; faster, needs both Flash int8 options",
+    )
+    parser.add_argument(
+        "--flash-overlap", choices=["decode", "reuse"], default="decode",
+        help="reuse: do not decode the frame two windows share twice; changes the output slightly",
+    )
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="All INT8 and tile options above and --flash-overlap reuse",
     )
     parser.add_argument(
         "--wan-offload", action="store_true",
@@ -80,7 +119,11 @@ def parse_args(argv=None):
         "--resume-interval", type=int, default=600,
         help="Approximate frames per restartable part (default: 600)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.fast:
+        for name, value in FAST.items():
+            setattr(args, name, value)
+    return args
 
 
 @torch.no_grad()
@@ -103,6 +146,7 @@ def run(args):
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
     device = torch.device(args.device)
+    int8_options = {name: getattr(args, name) for name in FAST if name != "wan_weights"}
     stream = build_stream(
         args.wan_checkpoint,
         args.flash_checkpoint,
@@ -114,6 +158,7 @@ def run(args):
         kv_cache_dtype=args.kv_cache_dtype,
         wan_weights=args.wan_weights,
         wan_offload=args.wan_offload,
+        **int8_options,
     )
     wan, wan_weights = stream.wan, stream.wan_weights
     if args.wan_offload:
@@ -143,6 +188,12 @@ def run(args):
                 "max_frames": args.max_frames,
                 "fps": str(fps),
                 "encode_threads": args.encode_threads,
+                # Only what differs from the defaults, so that older parts stay valid.
+                **{
+                    name: value
+                    for name, value in int8_options.items()
+                    if value not in ("native", "full", "decode")
+                },
             },
             segment_frames,
         )
