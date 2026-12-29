@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 from refvsr_inference.media import (
+    COLOR_MATRICES,
     VIDEO_CODECS,
     VideoWriter,
     check_encoder,
@@ -119,6 +120,11 @@ def parse_args(argv=None):
         "--video-codec", choices=VIDEO_CODECS, default="libx264",
         help="h264_nvenc and hevc_nvenc encode on the GPU, much faster (default: libx264)",
     )
+    parser.add_argument(
+        "--color-matrix", choices=COLOR_MATRICES, default="bt601",
+        help="bt709: write BT.709 video, as players expect of HD, instead of upstream's "
+        "BT.601; changes the encoded pixels (default: bt601)",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-audio", action="store_true", help="Do not copy the input audio")
     parser.add_argument(
@@ -208,6 +214,7 @@ def run(args):
                 "encode_threads": args.encode_threads,
                 # Only what differs from the defaults, so that older parts stay valid.
                 **({} if args.video_codec == "libx264" else {"video_codec": args.video_codec}),
+                **({} if args.color_matrix == "bt601" else {"color_matrix": args.color_matrix}),
                 **{
                     name: value
                     for name, value in int8_options.items()
@@ -271,6 +278,7 @@ def run(args):
                     threads=args.encode_threads,
                     codec=args.video_codec,
                     gpu=encoder_gpu,
+                    matrix=args.color_matrix,
                 )
                 writer.__enter__()
             # Queued for the encoder thread, which also waits for the frame to leave the GPU:

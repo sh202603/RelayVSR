@@ -140,6 +140,11 @@ temporal RoPE. Override either path with `--wan-checkpoint` or `--flash-checkpoi
   one for outputs wider than 4096 pixels. Both are constant quality, set to
   match x264 in PSNR, and take about 0.6 GiB of VRAM at 4K. They need an
   NVIDIA GPU with NVENC.
+- `--color-matrix bt709`: write BT.709 video. By default the pixel values are
+  upstream's, which use the BT.601 matrix, and the output now says so in its
+  colour tags (upstream leaves them out, and players then take HD video for
+  BT.709 and shift the colours). Players that ignore the tags need this
+  option; it changes the encoded pixels.
 - `--overwrite`: replace an existing output.
 - `--no-audio`: do not copy the input audio.
 

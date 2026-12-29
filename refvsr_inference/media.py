@@ -12,6 +12,7 @@ from pathlib import Path
 import av
 import numpy as np
 import torch
+from av.video.reformatter import Colorspace
 from PIL import Image
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -206,6 +207,12 @@ ENCODERS = {
     "hevc_nvenc": {**_NVENC, "cq": "22", "maxrate": "200M", "bufsize": "400M"},
 }
 VIDEO_CODECS = tuple(ENCODERS)
+# How RGB becomes YUV. bt601 is what swscale does when it is told nothing, and so what
+# upstream writes; players take HD video without a tag for BT.709 and show its colours shifted.
+COLOR_MATRICES = ("bt601", "bt709")
+# AVColorSpace / AVColorPrimaries / AVColorTransferCharacteristic / AVColorRange values.
+# SMPTE 170M as a colour space is the BT.601 matrix.
+_BT709, _SMPTE170M, _LIMITED_RANGE = 1, 6, 1
 # The longest side each NVENC encoder opens.
 NVENC_MAX_SIDE = {"h264_nvenc": 4096, "hevc_nvenc": 8192}
 
@@ -274,15 +281,21 @@ class VideoWriter:
 
     QUEUE_FRAMES = 8
 
-    def __init__(self, path, fps, threads=1, codec="libx264", gpu=None):
+    def __init__(self, path, fps, threads=1, codec="libx264", gpu=None, matrix="bt601"):
         """``threads`` is for libx264. ``gpu`` is the index of the GPU an NVENC codec
-        encodes on; None leaves the choice to the encoder."""
+        encodes on; None leaves the choice to the encoder.
+
+        ``matrix`` bt601 keeps upstream's YUV values and says so in the stream; bt709
+        converts with the matrix that players expect of HD video, which changes the values.
+        """
         if threads < 0:
             raise ValueError("Encoder threads must be 0 (automatic) or positive.")
         if codec not in ENCODERS:
             raise ValueError(f"Video codec must be one of {', '.join(ENCODERS)}.")
+        if matrix not in COLOR_MATRICES:
+            raise ValueError(f"Color matrix must be one of {', '.join(COLOR_MATRICES)}.")
         self.path, self.fps, self.threads = Path(path), fps, threads
-        self.codec, self.gpu = codec, gpu
+        self.codec, self.gpu, self.matrix = codec, gpu, matrix
         self.container = self.stream = None
         self.frames = 0
         self._shape = None
@@ -397,7 +410,18 @@ class VideoWriter:
             elif self.codec == "hevc_nvenc":
                 # The tag Apple's players ask of HEVC in MP4.
                 self.stream.codec_context.codec_tag = "hvc1"
-        for packet in self.stream.encode(av.VideoFrame.from_ndarray(rgb, format="rgb24")):
+            # Tags only describe the frames; they do not change them. The RGB values are the
+            # input's, taken for BT.709 primaries and transfer as HD sources have them. MP4
+            # gets its own colour box only when all three are given.
+            context = self.stream.codec_context
+            context.color_range = _LIMITED_RANGE
+            context.color_primaries = context.color_trc = _BT709
+            context.colorspace = _BT709 if self.matrix == "bt709" else _SMPTE170M
+        frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+        if self.matrix == "bt709":
+            # Otherwise the encoder converts, with swscale's default matrix.
+            frame = frame.reformat(format=self.stream.pix_fmt, dst_colorspace=Colorspace.ITU709)
+        for packet in self.stream.encode(frame):
             self.container.mux(packet)
 
     def _join(self, discard):
