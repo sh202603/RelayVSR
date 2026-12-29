@@ -41,6 +41,9 @@ the frames are identical to upstream.
   [Long videos](#long-videos).
 - **Multi-threaded encoding** with `--encode-threads`, and per-stage timings
   and peak VRAM printed after every run.
+- **Non-blocking I/O**: the input is decoded ahead on its own thread, and the
+  models do not wait for a frame to reach or leave the GPU. The output is
+  unchanged.
 
 On an RTX 5080, 960×540 → 4K runs at about 11.4 fps with
 `--fast --window-size 32 --encode-threads 0`, including decoding and encoding.
