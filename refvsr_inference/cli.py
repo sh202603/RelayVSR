@@ -3,12 +3,17 @@
 import argparse
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import torch
 
 from refvsr_inference.media import (
+    COLOR_MATRICES,
+    VIDEO_CODECS,
     VideoWriter,
+    check_encoder,
+    encoder_gpu_bytes,
     frame_count,
     has_audio,
     input_fps,
@@ -30,6 +35,8 @@ FAST = {
     "flash_attention_range": "tile",
     "flash_overlap": "reuse",
 }
+# Input frames decoded ahead of the models on a worker thread.
+PREFETCH_FRAMES = 8
 
 
 def parse_args(argv=None):
@@ -109,6 +116,15 @@ def parse_args(argv=None):
         "--encode-threads", type=int, default=1,
         help="x264 threads; 0 lets the encoder choose (default: 1)",
     )
+    parser.add_argument(
+        "--video-codec", choices=VIDEO_CODECS, default="libx264",
+        help="h264_nvenc and hevc_nvenc encode on the GPU, much faster (default: libx264)",
+    )
+    parser.add_argument(
+        "--color-matrix", choices=COLOR_MATRICES, default="bt601",
+        help="bt709: write BT.709 video, as players expect of HD, instead of upstream's "
+        "BT.601; changes the encoded pixels (default: bt601)",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-audio", action="store_true", help="Do not copy the input audio")
     parser.add_argument(
@@ -146,6 +162,10 @@ def run(args):
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
     device = torch.device(args.device)
+    # NVENC encodes on the GPU the models run on.
+    encoder_gpu = device.index if device.type == "cuda" else None
+    if args.video_codec != "libx264":
+        check_encoder(args.video_codec, fps, gpu=encoder_gpu)
     int8_options = {name: getattr(args, name) for name in FAST if name != "wan_weights"}
     stream = build_stream(
         args.wan_checkpoint,
@@ -159,6 +179,10 @@ def run(args):
         wan_weights=args.wan_weights,
         wan_offload=args.wan_offload,
         **int8_options,
+    )
+    # What the encoder will take of the GPU counts when the K/V cache is placed.
+    stream.external_gpu_bytes = lambda height, width: encoder_gpu_bytes(
+        args.video_codec, height, width
     )
     wan, wan_weights = stream.wan, stream.wan_weights
     if args.wan_offload:
@@ -189,6 +213,8 @@ def run(args):
                 "fps": str(fps),
                 "encode_threads": args.encode_threads,
                 # Only what differs from the defaults, so that older parts stay valid.
+                **({} if args.video_codec == "libx264" else {"video_codec": args.video_codec}),
+                **({} if args.color_matrix == "bt601" else {"color_matrix": args.color_matrix}),
                 **{
                     name: value
                     for name, value in int8_options.items()
@@ -203,10 +229,14 @@ def run(args):
     done = first + 1 if checkpoint is not None else 0
     if done:
         print(f"Resuming after frame {first} ({len(store.segments)} finished parts)")
+    # Decoded ahead into page-locked memory: the models do not wait for the next frame, and
+    # its upload does not wait for the GPU.
     frames = iter_frames(
         args.input,
         max_frames=None if args.max_frames is None else args.max_frames - first,
         start_frame=args.start_frame + first,
+        pin_memory=device.type == "cuda",
+        prefetch=PREFETCH_FRAMES,
     )
     packets = (
         InputFrame(i, rgb, source_time=i / float(fps)) for i, rgb in enumerate(frames, first)
@@ -221,6 +251,15 @@ def run(args):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     stage_ms, stage_calls = {}, {}
+    spans = deque()
+
+    def settle_spans(wait):
+        """Add up the spans the GPU has finished; with ``wait``, all of them."""
+        while spans and (wait or spans[0][1].done()):
+            name, span = spans.popleft()
+            stage_ms[name] = stage_ms.get(name, 0.0) + span.milliseconds()
+            stage_calls[name] = stage_calls.get(name, 0) + 1
+
     # Frames of the whole run, counting the ones an earlier run already finished.
     expected = frame_count(args.input)
     if expected is not None:
@@ -237,16 +276,19 @@ def run(args):
                     args.output if store is None else store.tail_path,
                     fps,
                     threads=args.encode_threads,
+                    codec=args.video_codec,
+                    gpu=encoder_gpu,
+                    matrix=args.color_matrix,
                 )
                 writer.__enter__()
-            # Queued for the encoder thread; the stream does not wait for x264.
-            writer.write(to_uint8(result.rgb).cpu())
+            # Queued for the encoder thread, which also waits for the frame to leave the GPU:
+            # the stream waits neither for the copy nor for x264.
+            writer.write(to_uint8(result.rgb))
             new_frames += 1
             progress.update()
-            # The frame is already on the CPU, so resolving its spans cannot stall the stream.
-            for name, span in result.timings:
-                stage_ms[name] = stage_ms.get(name, 0.0) + span.milliseconds()
-                stage_calls[name] = stage_calls.get(name, 0) + 1
+            # Waiting for a span here would make the stream wait for the GPU after all.
+            spans.extend(result.timings)
+            settle_spans(wait=False)
             if (
                 store is not None
                 and result.index == result.window_end
@@ -261,6 +303,7 @@ def run(args):
         if writer is not None:
             finished, writer = writer, None
             finished.__exit__(None, None, None)
+        settle_spans(wait=True)
     except BaseException:
         if writer is not None:
             writer.__exit__(*sys.exc_info())
@@ -287,6 +330,8 @@ def run(args):
     total = done + new_frames
     print(f"Saved {total} frames to {args.output} ({elapsed:.2f}s)")
     print(f"Audio: {'copied' if copied_audio else 'none'}")
+    if args.video_codec != "libx264":
+        print(f"Video codec: {args.video_codec}")
     print(
         f"Wan weights: {wan_weights}; "
         f"K/V cache: {stream.resolved_wan_kv_cache}, {args.kv_cache_dtype}"

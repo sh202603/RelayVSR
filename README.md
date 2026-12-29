@@ -41,6 +41,11 @@ the frames are identical to upstream.
   [Long videos](#long-videos).
 - **Multi-threaded encoding** with `--encode-threads`, and per-stage timings
   and peak VRAM printed after every run.
+- **Optional GPU encoding**: `--video-codec h264_nvenc` or `hevc_nvenc` takes
+  the encoder out of the way of the models.
+- **Non-blocking I/O**: the input is decoded ahead on its own thread, and the
+  models do not wait for a frame to reach or leave the GPU. The output is
+  unchanged.
 
 On an RTX 5080, 960×540 → 4K runs at about 11.4 fps with
 `--fast --window-size 32 --encode-threads 0`, including decoding and encoding.
@@ -129,6 +134,17 @@ temporal RoPE. Override either path with `--wan-checkpoint` or `--flash-checkpoi
   of 1 is the slowest but matches upstream; at 4K output, more threads make
   the run 1.5 to 2 times as fast. The encoded bitstream depends on the thread
   count.
+- `--video-codec h264_nvenc`: encode on the GPU instead of with x264. With
+  `--fast`, a 4K output ran 1.5 times as fast as with `--encode-threads 0`,
+  and a 2496×1440 one 1.2 times. `hevc_nvenc` makes smaller files and is the
+  one for outputs wider than 4096 pixels. Both are constant quality, set to
+  match x264 in PSNR, and take about 0.6 GiB of VRAM at 4K. They need an
+  NVIDIA GPU with NVENC.
+- `--color-matrix bt709`: write BT.709 video. By default the pixel values are
+  upstream's, which use the BT.601 matrix, and the output now says so in its
+  colour tags (upstream leaves them out, and players then take HD video for
+  BT.709 and shift the colours). Players that ignore the tags need this
+  option; it changes the encoded pixels.
 - `--overwrite`: replace an existing output.
 - `--no-audio`: do not copy the input audio.
 
@@ -214,6 +230,9 @@ The last two change the output slightly, so they are off by default. `--fast`
 INT8 options, `--wan-weights fp8` is the fastest on a 16 GB GPU at 4K output; adding
 `--kv-cache gpu --kv-cache-dtype int8` uses 5 GiB more VRAM for about the same
 speed. `--wan-weights fp8 --kv-cache cpu --wan-offload` uses the least VRAM.
+The FP8 and INT8 weights are converted block by block while loading, so
+loading takes about 5 GiB of VRAM rather than the 9.6 GiB of the whole BF16
+model.
 
 ## Long videos
 

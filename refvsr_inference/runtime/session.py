@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from ..checkpoints import load_checkpoints
-from ..models.int8_linear import convert_block_int8, convert_wan_int8
+from ..models.int8_linear import convert_block_int8
 from ..models.wan.fp8 import (
     convert_block_fp8,
     convert_wan_fp8,
@@ -75,12 +75,16 @@ def build_stream(
     if wan_offload and device.type != "cuda":
         raise ValueError("--wan-offload requires a CUDA device.")
     compute_dtype = DTYPES[dtype]
+    # FP8 and INT8 blocks are half the size of the BF16 ones they are made from. Converting
+    # each block as it is read keeps the whole BF16 model from ever being on the GPU, where
+    # it would be the peak of the run.
+    block_by_block = wan_offload or (wan_weights != "bf16" and device.type == "cuda")
     wan, flash = load_checkpoints(
         wan_checkpoint,
         flash_checkpoint,
         device=device,
         dtype=compute_dtype,
-        wan_blocks_on_host=wan_offload,
+        defer_wan_blocks=block_by_block,
     )
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
@@ -93,12 +97,18 @@ def build_stream(
             "kv_cache_window_size": wan.temporal_context_frames,
         },
     )
-    if wan_offload:
+    if block_by_block:
         # One pass over the blocks: each is read from the file, builds its part of the text
-        # cache, becomes FP8 or INT8 if asked (still last, with no cast after it) and is packed into
-        # host memory, so that a single block is ever outside the locked host buffer.
+        # cache and becomes FP8 or INT8 if asked (still last, with no cast after it). With
+        # ``wan_offload`` it is then packed into host memory, so that a single block is ever
+        # outside the locked host buffer; without, it stays on the GPU, with a single block
+        # there in BF16.
         fp8 = wan_weights == "fp8" and fp8_available(wan)
-        streamer = WanBlockStreamer(device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v))
+        streamer = None
+        if wan_offload:
+            streamer = WanBlockStreamer(
+                device, skip=lambda block: (block.attn2.to_k, block.attn2.to_v)
+            )
 
         def finish(block):
             # The text K/V are cached now, so their projections can leave the GPU.
@@ -108,7 +118,8 @@ def build_stream(
                 convert_block_fp8(block)
             elif wan_weights == "int8":
                 convert_block_int8(block)
-            streamer.pack(block)
+            if streamer is not None:
+                streamer.pack(block)
 
         reader = wan.block_reader
         with blocks_from_checkpoint(wan.blocks, reader, device, compute_dtype, finish):
@@ -120,20 +131,22 @@ def build_stream(
             )
         reader.close()
         del wan.block_reader
-        streamer.start(wan.blocks)
-        wan.block_streamer = streamer
+        if streamer is not None:
+            streamer.start(wan.blocks)
+            wan.block_streamer = streamer
+        else:
+            # What the BF16 blocks took and their conversions did not need again.
+            torch.cuda.empty_cache()
         resolved_weights = "bf16" if wan_weights == "fp8" and not fp8 else wan_weights
     else:
+        # BF16 weights, or FP8 asked for away from a GPU, which warns and stays BF16.
         sampler.prepare_streaming(
             model=wan, prompt_embeds=wan.prompt_embeds, device=device, compute_dtype=compute_dtype
         )
         # The text K/V are cached now, so their projections can leave the GPU.
         release_cross_attention_kv(wan)
-        # The conversion comes last: a later dtype cast would turn the weights back.
         resolved_weights = wan_weights
-        if wan_weights == "int8":
-            convert_wan_int8(wan)
-        elif wan_weights == "fp8" and not convert_wan_fp8(wan):
+        if wan_weights == "fp8" and not convert_wan_fp8(wan):
             resolved_weights = "bf16"
     if wan_attention == "int8":
         wan.use_int8_attention(tiles=wan_attention_range == "tile")
@@ -164,4 +177,9 @@ def build_stream(
 
 def to_uint8(rgb: torch.Tensor) -> torch.Tensor:
     """An ``OutputFrame.rgb`` ([1,3,H,W] in [-1,1]) as uint8 [H,W,3] on its device."""
-    return rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous()
+    chw = rgb[0]
+    # The first operation reads CHW and writes HWC: the same values as converting first
+    # and transposing after, without a transposing copy of the whole frame.
+    hwc = chw.new_empty((*chw.shape[1:], chw.shape[0]))
+    torch.add(chw.permute(1, 2, 0), 1, out=hwc)
+    return hwc.mul_(127.5).clamp_(0, 255).to(torch.uint8)

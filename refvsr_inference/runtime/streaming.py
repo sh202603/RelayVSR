@@ -104,6 +104,9 @@ class CollaborativeFrameStream:
         self.wan_kv_cache = wan_kv_cache
         self.wan_kv_cache_dtype = wan_kv_cache_dtype
         self.resolved_wan_kv_cache = None
+        # GPU memory that the caller will use next to the stream (a hardware encoder), as a
+        # function of the output height and width; ``auto`` leaves room for it.
+        self.external_gpu_bytes = None
         self.last_keyframe_indices: deque[int] = deque(maxlen=10000)
         self.keyframe_count = 0
         self.capture_state = False
@@ -156,6 +159,10 @@ class CollaborativeFrameStream:
         # Headroom for Wan activations and the Flash decoder, which grows with the output.
         headroom = 2**30 + 320 * (self.scale * padded_height) * (self.scale * padded_width)
         headroom += self.flash.int8_state_bytes(padded_height, padded_width)
+        if self.external_gpu_bytes is not None:
+            headroom += self.external_gpu_bytes(
+                self.scale * padded_height, self.scale * padded_width
+            )
         needed = self.wan_kv_cache_bytes(padded_height, padded_width)
         return "gpu" if needed + headroom <= free else "cpu"
 

@@ -80,12 +80,12 @@ class WanBlockReader:
 
 @torch.no_grad()
 def load_checkpoints(
-    wan_path, flash_path, *, device="cuda", dtype=torch.bfloat16, wan_blocks_on_host=False
+    wan_path, flash_path, *, device="cuda", dtype=torch.bfloat16, defer_wan_blocks=False
 ):
     """Wan includes its prompt; both files include their architecture metadata.
 
     The factor (4x or 2x) follows from the files; ``flash.upscale_factor`` holds it.
-    With ``wan_blocks_on_host`` only the rest of Wan is loaded, to ``device``; the blocks
+    With ``defer_wan_blocks`` only the rest of Wan is loaded, to ``device``; the blocks
     stay empty and ``wan.block_reader`` reads them from the file one at a time.
     """
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
@@ -129,7 +129,7 @@ def load_checkpoints(
         wan.lq_proj = wan.build_lq_proj(wan_scale)
         wan.register_buffer("prompt_embeds", torch.empty(prompt_shape))
         flash = FlashVSRConditionNet.from_variant(variant, **flash_config)
-    if wan_blocks_on_host:
+    if defer_wan_blocks:
         # The blocks stay empty here; WanBlockReader fills them one at a time later.
         reader = WanBlockReader(wan_path)
         with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
@@ -141,7 +141,7 @@ def load_checkpoints(
     else:
         wan.load_state_dict(load_file(str(wan_path), device="cpu"), strict=True, assign=True)
     flash.load_state_dict(load_file(str(flash_path), device="cpu"), strict=True, assign=True)
-    if wan_blocks_on_host:
+    if defer_wan_blocks:
         wan = wan.to(dtype=dtype).eval().requires_grad_(False)
         for child in wan.children():
             if child is not wan.blocks:
