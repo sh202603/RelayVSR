@@ -41,6 +41,8 @@ the frames are identical to upstream.
   [Long videos](#long-videos).
 - **Multi-threaded encoding** with `--encode-threads`, and per-stage timings
   and peak VRAM printed after every run.
+- **Optional GPU encoding**: `--video-codec h264_nvenc` or `hevc_nvenc` takes
+  the encoder out of the way of the models.
 - **Non-blocking I/O**: the input is decoded ahead on its own thread, and the
   models do not wait for a frame to reach or leave the GPU. The output is
   unchanged.
@@ -132,6 +134,12 @@ temporal RoPE. Override either path with `--wan-checkpoint` or `--flash-checkpoi
   of 1 is the slowest but matches upstream; at 4K output, more threads make
   the run 1.5 to 2 times as fast. The encoded bitstream depends on the thread
   count.
+- `--video-codec h264_nvenc`: encode on the GPU instead of with x264. With
+  `--fast`, a 4K output ran 1.5 times as fast as with `--encode-threads 0`,
+  and a 2496×1440 one 1.2 times. `hevc_nvenc` makes smaller files and is the
+  one for outputs wider than 4096 pixels. Both are constant quality, set to
+  match x264 in PSNR, and take about 0.6 GiB of VRAM at 4K. They need an
+  NVIDIA GPU with NVENC.
 - `--overwrite`: replace an existing output.
 - `--no-audio`: do not copy the input audio.
 

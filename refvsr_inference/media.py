@@ -194,6 +194,69 @@ def _host_buffers(frame, count):
     return buffers
 
 
+# Encoder settings by codec. libx264's are upstream's. NVENC is constant quality without a
+# bitrate target. On whole 4K and 1440p outputs of this model, these CQ values gave a luma
+# PSNR 0.5 to 1.0 dB above x264 at CRF 18, in files 0.84 to 0.92 times its size with H.264
+# and 0.65 to 0.68 times with HEVC. Two steps higher, the PSNR at 1440p fell below x264.
+_NVENC = {"preset": "p5", "tune": "hq", "rc": "vbr", "b": "0"}
+ENCODERS = {
+    "libx264": {"crf": "18", "preset": "fast"},
+    "h264_nvenc": {**_NVENC, "cq": "21"},
+    # Without a ceiling of its own, hevc_nvenc stops near 23 Mbit/s at 4K whatever the CQ.
+    "hevc_nvenc": {**_NVENC, "cq": "22", "maxrate": "200M", "bufsize": "400M"},
+}
+VIDEO_CODECS = tuple(ENCODERS)
+# The longest side each NVENC encoder opens.
+NVENC_MAX_SIDE = {"h264_nvenc": 4096, "hevc_nvenc": 8192}
+
+
+def encoder_gpu_bytes(codec, height, width):
+    """GPU memory an encoder holds for frames of this size; 0 for the CPU encoder.
+
+    Measured on an RTX 5080: 0.43 GiB at 2496x1440 and 0.62 GiB at 3840x2160, for both
+    NVENC codecs. This is that line with some slack.
+    """
+    if codec not in NVENC_MAX_SIDE:
+        return 0
+    return int((0.35 + 0.045 * height * width / 1e6) * 2**30)
+
+
+def check_encoder(codec, fps, gpu=None):
+    """Encode one small frame, so that an encoder this system cannot open (no NVENC, an old
+    driver, a PyAV build without it) fails before the models are loaded."""
+    logs, level = [], av.logging.get_level()
+    # FFmpeg says why in its log, which PyAV drops unless a level is set.
+    av.logging.set_level(av.logging.ERROR)
+    try:
+        with av.logging.Capture() as logs:
+            context = av.CodecContext.create(codec, "w")
+            context.width = context.height = 256
+            context.pix_fmt = "yuv420p"
+            context.framerate = Fraction(fps)
+            context.time_base = 1 / Fraction(fps)
+            context.options = _encoder_options(codec, gpu)
+            frame = av.VideoFrame(256, 256, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            frame.pts = 0
+            context.encode(frame)
+            context.encode(None)
+    except Exception as error:
+        said = "; ".join(dict.fromkeys(" ".join(text.split()) for _, _, text in logs))
+        raise RuntimeError(
+            f"The encoder {codec} cannot be used on this system: {said or error}"
+        ) from error
+    finally:
+        av.logging.set_level(level)
+
+
+def _encoder_options(codec, gpu):
+    options = dict(ENCODERS[codec])
+    if codec in NVENC_MAX_SIDE and gpu is not None:
+        options["gpu"] = str(gpu)
+    return options
+
+
 class VideoWriter:
     """Encode frames on a worker thread, in the order they were written.
 
@@ -211,10 +274,15 @@ class VideoWriter:
 
     QUEUE_FRAMES = 8
 
-    def __init__(self, path, fps, threads=1):
+    def __init__(self, path, fps, threads=1, codec="libx264", gpu=None):
+        """``threads`` is for libx264. ``gpu`` is the index of the GPU an NVENC codec
+        encodes on; None leaves the choice to the encoder."""
         if threads < 0:
             raise ValueError("Encoder threads must be 0 (automatic) or positive.")
+        if codec not in ENCODERS:
+            raise ValueError(f"Video codec must be one of {', '.join(ENCODERS)}.")
         self.path, self.fps, self.threads = Path(path), fps, threads
+        self.codec, self.gpu = codec, gpu
         self.container = self.stream = None
         self.frames = 0
         self._shape = None
@@ -315,11 +383,20 @@ class VideoWriter:
     def _encode(self, rgb):
         if self.stream is None:
             h, w = rgb.shape[:2]
-            self.stream = self.container.add_stream("libx264", rate=self.fps)
+            limit = NVENC_MAX_SIDE.get(self.codec)
+            if limit is not None and max(h, w) > limit:
+                raise ValueError(
+                    f"{self.codec} encodes up to {limit} pixels a side; the output is {w}x{h}."
+                )
+            self.stream = self.container.add_stream(self.codec, rate=self.fps)
             self.stream.height, self.stream.width = h, w
             self.stream.pix_fmt = "yuv420p" if h % 2 == w % 2 == 0 else "yuv444p"
-            self.stream.options = {"crf": "18", "preset": "fast"}
-            self.stream.codec_context.thread_count = self.threads
+            self.stream.options = _encoder_options(self.codec, self.gpu)
+            if self.codec == "libx264":
+                self.stream.codec_context.thread_count = self.threads
+            elif self.codec == "hevc_nvenc":
+                # The tag Apple's players ask of HEVC in MP4.
+                self.stream.codec_context.codec_tag = "hvc1"
         for packet in self.stream.encode(av.VideoFrame.from_ndarray(rgb, format="rgb24")):
             self.container.mux(packet)
 
@@ -437,6 +514,9 @@ def publish_video(parts, output, fps, *, audio_from=None, audio_start=0.0):
             template = probe.streams.video[0]
             video = out.add_stream_from_template(template)
             video.time_base = template.time_base
+            if template.codec_context.name == "hevc":
+                # As VideoWriter tags it; the copy would fall back to the muxer's hev1.
+                video.codec_context.codec_tag = "hvc1"
             frame_ticks = int(1 / (Fraction(fps) * template.time_base))
             streams = [_video_packets(parts, video, frame_ticks)]
             source = None

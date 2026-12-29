@@ -9,7 +9,10 @@ from pathlib import Path
 import torch
 
 from refvsr_inference.media import (
+    VIDEO_CODECS,
     VideoWriter,
+    check_encoder,
+    encoder_gpu_bytes,
     frame_count,
     has_audio,
     input_fps,
@@ -112,6 +115,10 @@ def parse_args(argv=None):
         "--encode-threads", type=int, default=1,
         help="x264 threads; 0 lets the encoder choose (default: 1)",
     )
+    parser.add_argument(
+        "--video-codec", choices=VIDEO_CODECS, default="libx264",
+        help="h264_nvenc and hevc_nvenc encode on the GPU, much faster (default: libx264)",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-audio", action="store_true", help="Do not copy the input audio")
     parser.add_argument(
@@ -149,6 +156,10 @@ def run(args):
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
     device = torch.device(args.device)
+    # NVENC encodes on the GPU the models run on.
+    encoder_gpu = device.index if device.type == "cuda" else None
+    if args.video_codec != "libx264":
+        check_encoder(args.video_codec, fps, gpu=encoder_gpu)
     int8_options = {name: getattr(args, name) for name in FAST if name != "wan_weights"}
     stream = build_stream(
         args.wan_checkpoint,
@@ -162,6 +173,10 @@ def run(args):
         wan_weights=args.wan_weights,
         wan_offload=args.wan_offload,
         **int8_options,
+    )
+    # What the encoder will take of the GPU counts when the K/V cache is placed.
+    stream.external_gpu_bytes = lambda height, width: encoder_gpu_bytes(
+        args.video_codec, height, width
     )
     wan, wan_weights = stream.wan, stream.wan_weights
     if args.wan_offload:
@@ -192,6 +207,7 @@ def run(args):
                 "fps": str(fps),
                 "encode_threads": args.encode_threads,
                 # Only what differs from the defaults, so that older parts stay valid.
+                **({} if args.video_codec == "libx264" else {"video_codec": args.video_codec}),
                 **{
                     name: value
                     for name, value in int8_options.items()
@@ -253,6 +269,8 @@ def run(args):
                     args.output if store is None else store.tail_path,
                     fps,
                     threads=args.encode_threads,
+                    codec=args.video_codec,
+                    gpu=encoder_gpu,
                 )
                 writer.__enter__()
             # Queued for the encoder thread, which also waits for the frame to leave the GPU:
@@ -304,6 +322,8 @@ def run(args):
     total = done + new_frames
     print(f"Saved {total} frames to {args.output} ({elapsed:.2f}s)")
     print(f"Audio: {'copied' if copied_audio else 'none'}")
+    if args.video_codec != "libx264":
+        print(f"Video codec: {args.video_codec}")
     print(
         f"Wan weights: {wan_weights}; "
         f"K/V cache: {stream.resolved_wan_kv_cache}, {args.kv_cache_dtype}"
