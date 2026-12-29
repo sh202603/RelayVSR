@@ -230,6 +230,9 @@ The last two change the output slightly, so they are off by default. `--fast`
 INT8 options, `--wan-weights fp8` is the fastest on a 16 GB GPU at 4K output; adding
 `--kv-cache gpu --kv-cache-dtype int8` uses 5 GiB more VRAM for about the same
 speed. `--wan-weights fp8 --kv-cache cpu --wan-offload` uses the least VRAM.
+The FP8 and INT8 weights are converted block by block while loading, so
+loading takes about 5 GiB of VRAM rather than the 9.6 GiB of the whole BF16
+model.
 
 ## Long videos
 
