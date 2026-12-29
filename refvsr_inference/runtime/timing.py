@@ -21,6 +21,12 @@ class DeviceSpan:
         self.cpu_ms = (time.perf_counter() - self.started) * 1000
         return self
 
+    def done(self):
+        """Whether ``milliseconds`` can answer without waiting for the device."""
+        if self.cpu_ms is None:
+            raise RuntimeError("Unfinished device span.")
+        return not self.cuda or self.end.query()
+
     def milliseconds(self):
         if self.cpu_ms is None:
             raise RuntimeError("Unfinished device span.")

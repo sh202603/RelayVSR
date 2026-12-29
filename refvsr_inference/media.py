@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import tempfile
 import threading
+import warnings
 from fractions import Fraction
 from pathlib import Path
 
@@ -62,8 +63,18 @@ def frame_count(path):
     return None
 
 
-def iter_frames(path, *, max_frames=None, start_frame=0):
-    path = Path(path)
+def iter_frames(path, *, max_frames=None, start_frame=0, pin_memory=False, prefetch=0):
+    """Yield the input as uint8 RGB [3,H,W] tensors.
+
+    With ``pin_memory`` the frames are in page-locked memory, so that a ``non_blocking``
+    copy to the GPU does not make the caller wait for it. With ``prefetch`` a worker
+    thread decodes up to that many frames ahead of the caller. Neither changes the frames.
+    """
+    frames = _decode_frames(Path(path), max_frames, start_frame, pin_memory)
+    return _prefetch(frames, prefetch) if prefetch > 0 else frames
+
+
+def _decode_frames(path, max_frames, start_frame, pin_memory):
     if not path.exists():
         raise FileNotFoundError(path)
     if start_frame < 0 or (max_frames is not None and max_frames < 1):
@@ -92,7 +103,18 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
         for index, rgb in enumerate(source):
             if index < start_frame:
                 continue
-            yield torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).contiguous()
+            chw = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1)
+            frame = None
+            if pin_memory:
+                try:
+                    frame = torch.empty(chw.shape, dtype=chw.dtype, pin_memory=True).copy_(chw)
+                except RuntimeError as error:
+                    warnings.warn(
+                        f"Input frames are not page-locked ({error}); uploads will wait.",
+                        stacklevel=2,
+                    )
+                    pin_memory = False
+            yield chw.contiguous() if frame is None else frame
             count += 1
             if count == max_frames:
                 break
@@ -100,6 +122,76 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
         source.close()
     if count == 0:
         raise ValueError("No frames were decoded from the requested input range.")
+
+
+# Adapted from https://github.com/qlmq/RelayVSR (Apache-2.0).
+def _prefetch(iterator, depth):
+    """Run ``iterator`` on a worker thread, up to ``depth`` items ahead of the caller.
+
+    Its errors are raised here, and closing this generator stops the thread. Every wait
+    has a timeout, which keeps Ctrl+C responsive on Windows.
+    """
+    items = queue.Queue(maxsize=depth)
+    stop = threading.Event()
+    end = object()
+    failure = []
+
+    def put(item):
+        while not stop.is_set():
+            try:
+                items.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def run():
+        try:
+            for item in iterator:
+                if not put(item):
+                    return
+        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread
+            failure.append(error)
+        finally:
+            # A generator must be closed by the thread that runs it.
+            iterator.close()
+        put(end)
+
+    thread = threading.Thread(target=run, name="relayvsr-decode", daemon=True)
+    thread.start()
+    try:
+        while True:
+            try:
+                item = items.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is end:
+                if failure:
+                    raise failure[0]
+                return
+            yield item
+    finally:
+        stop.set()
+        while thread.is_alive():
+            thread.join(0.1)
+
+
+def _host_buffers(frame, count):
+    """Host memory for ``count`` copies of ``frame``, page-locked if the system allows it."""
+    buffers, pin = [], True
+    while len(buffers) < count:
+        try:
+            buffers.append(torch.empty(frame.shape, dtype=frame.dtype, pin_memory=pin))
+        except RuntimeError as error:
+            if not pin:
+                raise
+            # A copy into pageable memory is not asynchronous: slower, but the same frames.
+            warnings.warn(
+                f"Output frames are not page-locked ({error}); each copy will wait for the GPU.",
+                stacklevel=2,
+            )
+            pin = False
+    return buffers
 
 
 class VideoWriter:
@@ -111,7 +203,10 @@ class VideoWriter:
     the same frames in the same order as a synchronous writer, so the bitstream
     is the same.
 
-    ``write`` does not copy: the caller must not modify the array afterwards.
+    A CUDA tensor is copied to host memory on a stream of its own, and it is the
+    worker that waits for the copy: the caller can queue the next frame's work on
+    the GPU while this one is still being computed. An array or a CPU tensor is
+    not copied at all: the caller must not modify it afterwards.
     """
 
     QUEUE_FRAMES = 8
@@ -125,6 +220,8 @@ class VideoWriter:
         self._shape = None
         self._queue = self._worker = self._error = None
         self._discard = False
+        # For CUDA frames: page-locked buffers that go round between the caller and the worker.
+        self._buffers = self._copy_stream = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,14 +237,17 @@ class VideoWriter:
         return self
 
     def write(self, frame):
-        rgb = frame.numpy() if isinstance(frame, torch.Tensor) else frame
-        if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype != np.uint8:
+        """Queue uint8 RGB [H,W,3]: a NumPy array, or a CPU or CUDA tensor."""
+        on_gpu = isinstance(frame, torch.Tensor) and frame.is_cuda
+        rgb = frame.numpy() if isinstance(frame, torch.Tensor) and not on_gpu else frame
+        uint8 = torch.uint8 if on_gpu else np.uint8
+        if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype != uint8:
             raise ValueError("Expected uint8 RGB [H,W,3].")
         if self._shape is None:
-            self._shape = rgb.shape[:2]
-        if rgb.shape[:2] != self._shape:
+            self._shape = tuple(rgb.shape[:2])
+        if tuple(rgb.shape[:2]) != self._shape:
             raise ValueError("Output dimensions changed.")
-        self._put(rgb)
+        self._put(self._copy_from_gpu(frame) if on_gpu else rgb)
         self.frames += 1
 
     def _put(self, item):
@@ -161,17 +261,56 @@ class VideoWriter:
             except queue.Full:
                 pass
 
+    def _free_buffer(self):
+        while True:
+            if self._error is not None:
+                raise self._error
+            try:
+                return self._buffers.get(timeout=0.2)
+            except queue.Empty:
+                pass
+
+    def _copy_from_gpu(self, frame):
+        """Start copying ``frame`` into a free buffer; return (buffer, copy-done event)."""
+        if self._buffers is None:
+            self._copy_stream = torch.cuda.Stream(frame.device)
+            # One for each queued frame, the one being encoded and the one being copied.
+            self._buffers = queue.Queue()
+            for buffer in _host_buffers(frame, self.QUEUE_FRAMES + 2):
+                self._buffers.put(buffer)
+        # Waits here while the encoder is the slower side, as a full queue does.
+        buffer = self._free_buffer()
+        computed = torch.cuda.Event()
+        computed.record(torch.cuda.current_stream(frame.device))
+        with torch.cuda.stream(self._copy_stream):
+            self._copy_stream.wait_event(computed)
+            buffer.copy_(frame, non_blocking=True)
+            # Blocking: the worker sleeps until the copy is done instead of spinning on a
+            # core that the encoder could use.
+            copied = torch.cuda.Event(blocking=True)
+            copied.record(self._copy_stream)
+        # The frame was allocated on the caller's stream: keep its memory until the copy is done.
+        frame.record_stream(self._copy_stream)
+        return buffer, copied
+
     def _run(self):
         while True:
-            rgb = self._queue.get()
-            if rgb is None:
+            item = self._queue.get()
+            if item is None:
                 return
-            if self._error is not None or self._discard:
-                continue  # keep draining so that the producer never blocks
+            buffer, copied = item if isinstance(item, tuple) else (None, None)
             try:
-                self._encode(rgb)
+                # After an error, keep draining so that the producer never blocks.
+                if self._error is None and not self._discard:
+                    if buffer is not None:
+                        copied.synchronize()
+                        item = buffer.numpy()
+                    self._encode(item)
             except BaseException as error:  # noqa: BLE001 - handed to the caller's thread
                 self._error = error
+            finally:
+                if buffer is not None:
+                    self._buffers.put(buffer)
 
     def _encode(self, rgb):
         if self.stream is None:
@@ -217,6 +356,10 @@ class VideoWriter:
             if self.container is not None:
                 self.container.close()
             self.temporary.unlink(missing_ok=True)
+            if self._copy_stream is not None:
+                # Copies of dropped frames may still be writing to the buffers.
+                self._copy_stream.synchronize()
+                self._buffers = self._copy_stream = None
 
 
 def _audio_stream(container):
@@ -278,7 +421,6 @@ def publish_video(parts, output, fps, *, audio_from=None, audio_start=0.0):
     audio that the MP4 container cannot carry is dropped with a warning.
     """
     import heapq
-    import warnings
 
     output = Path(output)
     parts = [Path(part) for part in parts]

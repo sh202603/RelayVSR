@@ -3,6 +3,7 @@
 import argparse
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import torch
@@ -30,6 +31,8 @@ FAST = {
     "flash_attention_range": "tile",
     "flash_overlap": "reuse",
 }
+# Input frames decoded ahead of the models on a worker thread.
+PREFETCH_FRAMES = 8
 
 
 def parse_args(argv=None):
@@ -203,10 +206,14 @@ def run(args):
     done = first + 1 if checkpoint is not None else 0
     if done:
         print(f"Resuming after frame {first} ({len(store.segments)} finished parts)")
+    # Decoded ahead into page-locked memory: the models do not wait for the next frame, and
+    # its upload does not wait for the GPU.
     frames = iter_frames(
         args.input,
         max_frames=None if args.max_frames is None else args.max_frames - first,
         start_frame=args.start_frame + first,
+        pin_memory=device.type == "cuda",
+        prefetch=PREFETCH_FRAMES,
     )
     packets = (
         InputFrame(i, rgb, source_time=i / float(fps)) for i, rgb in enumerate(frames, first)
@@ -221,6 +228,15 @@ def run(args):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     stage_ms, stage_calls = {}, {}
+    spans = deque()
+
+    def settle_spans(wait):
+        """Add up the spans the GPU has finished; with ``wait``, all of them."""
+        while spans and (wait or spans[0][1].done()):
+            name, span = spans.popleft()
+            stage_ms[name] = stage_ms.get(name, 0.0) + span.milliseconds()
+            stage_calls[name] = stage_calls.get(name, 0) + 1
+
     # Frames of the whole run, counting the ones an earlier run already finished.
     expected = frame_count(args.input)
     if expected is not None:
@@ -239,14 +255,14 @@ def run(args):
                     threads=args.encode_threads,
                 )
                 writer.__enter__()
-            # Queued for the encoder thread; the stream does not wait for x264.
-            writer.write(to_uint8(result.rgb).cpu())
+            # Queued for the encoder thread, which also waits for the frame to leave the GPU:
+            # the stream waits neither for the copy nor for x264.
+            writer.write(to_uint8(result.rgb))
             new_frames += 1
             progress.update()
-            # The frame is already on the CPU, so resolving its spans cannot stall the stream.
-            for name, span in result.timings:
-                stage_ms[name] = stage_ms.get(name, 0.0) + span.milliseconds()
-                stage_calls[name] = stage_calls.get(name, 0) + 1
+            # Waiting for a span here would make the stream wait for the GPU after all.
+            spans.extend(result.timings)
+            settle_spans(wait=False)
             if (
                 store is not None
                 and result.index == result.window_end
@@ -261,6 +277,7 @@ def run(args):
         if writer is not None:
             finished, writer = writer, None
             finished.__exit__(None, None, None)
+        settle_spans(wait=True)
     except BaseException:
         if writer is not None:
             writer.__exit__(*sys.exc_info())

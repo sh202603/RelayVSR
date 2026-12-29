@@ -164,4 +164,9 @@ def build_stream(
 
 def to_uint8(rgb: torch.Tensor) -> torch.Tensor:
     """An ``OutputFrame.rgb`` ([1,3,H,W] in [-1,1]) as uint8 [H,W,3] on its device."""
-    return rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous()
+    chw = rgb[0]
+    # The first operation reads CHW and writes HWC: the same values as converting first
+    # and transposing after, without a transposing copy of the whole frame.
+    hwc = chw.new_empty((*chw.shape[1:], chw.shape[0]))
+    torch.add(chw.permute(1, 2, 0), 1, out=hwc)
+    return hwc.mul_(127.5).clamp_(0, 255).to(torch.uint8)
